@@ -4,16 +4,17 @@ Rays Connect includes a Rust tunnel engine, a server and administration API, and
 
 ## Download the latest release
 
-Download a ready-to-run app or headless server from the [latest GitHub release](https://github.com/RaysConnect/rays-connect/releases/latest). App installers are also on the [download site](https://raysconnect.github.io/).
+Download a ready-to-run app or headless server from the [latest GitHub release](https://github.com/RaysConnect/rays-connect/releases/latest). Both are also on the [download site](https://raysconnect.github.io/).
 
 | Platform | Release asset | Install |
 | --- | --- | --- |
 | Headless Linux, AMD64 | [`rays-connect-server-linux-amd64.tar.gz`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-server-linux-amd64.tar.gz) | Extract the CLI and [configure it in your browser](https://raysconnect.github.io/server-config.html). |
+| Headless Linux, ARM64 | [`rays-connect-server-linux-arm64.tar.gz`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-server-linux-arm64.tar.gz) | Extract the CLI and [configure it in your browser](https://raysconnect.github.io/server-config.html). |
 | macOS, Apple Silicon | [`rays-connect-macos-arm64.dmg`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-macos-arm64.dmg) | Open the DMG and drag Rays Connect to Applications. |
 | Linux, Debian-based AMD64 | [`rays-connect-linux-amd64.deb`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-linux-amd64.deb) | Run `sudo apt install ./rays-connect-linux-amd64.deb` in the download directory. |
 | Android, ARM64 phones | [`rays-connect-android-arm64.apk`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-android-arm64.apk) | Open the APK on your phone and follow the installation prompts. |
 
-Verify the server archive with [`SHA256SUMS-headless-linux.txt`](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS-headless-linux.txt). Compare each app installer's SHA-256 hash with [`SHA256SUMS.txt`](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS.txt). Use `shasum -a 256 <filename>` on macOS or `sha256sum <filename>` on Linux. Check the release notes for signing and upgrade details. Windows x64 and Linux ARM64 installers are available in [v1.1.0](https://github.com/RaysConnect/rays-connect/releases/tag/v1.1.0).
+Verify the server archive with the [AMD64 checksums](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS-headless-linux.txt) or the [ARM64 checksums](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS-headless-linux-arm64.txt). Compare each app installer's SHA-256 hash with [`SHA256SUMS.txt`](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS.txt). Use `shasum -a 256 <filename>` on macOS or `sha256sum <filename>` on Linux. Check the release notes for signing and upgrade details. Windows x64 and Linux ARM64 installers are available in [v1.1.0](https://github.com/RaysConnect/rays-connect/releases/tag/v1.1.0).
 
 To connect, open **Client**, choose **Import profile**, and load the profile from your server administrator. Alternatively, choose **Enroll this device** and enter the control origin, the one-time token, the server public key, and the policy public key if supplied. Get the keys through a trusted channel from your administrator. Choose a connection mode and connect. Apps that use SOCKS5 explicitly can point to `127.0.0.1:1080`. See the [connection and routing guide](docs/connection-modes-and-routing.md) for platform support and split routing.
 
@@ -25,18 +26,26 @@ Use the downloaded desktop app for a local server. In **Settings**, enable **Add
 
 ### On a headless Linux server
 
-Download the [Linux AMD64 server archive](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-server-linux-amd64.tar.gz) and its [checksum file](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS-headless-linux.txt). Run the setup as a dedicated, unprivileged user. The CLI requires glibc 2.28 or newer. The JSON launcher requires Python 3.9 or newer.
+Download the server archive and matching checksum file above. Use AMD64 on `x86_64` hosts and ARM64 on `aarch64` hosts. Run the setup as a dedicated, unprivileged user. The CLI requires glibc 2.28 or newer. The JSON launcher requires Python 3.9 or newer.
 
 1. Open the [Rays Connect server configuration builder](https://raysconnect.github.io/server-config.html). Download `server.json` and, for managed Cloudflare, download `cloudflare.json` too. The builder keeps your settings in the browser. Keep passwords and API tokens on the server.
 2. On the server, verify and unpack the archive, then install the CLI and launcher.
 
    ```sh
-   sha256sum -c SHA256SUMS-headless-linux.txt
-   tar -xzf rays-connect-server-linux-amd64.tar.gz
-   install -d "$HOME/.local/bin" "$HOME/.config/rays-connect"
-   chmod 700 "$HOME/.config/rays-connect"
-   install -m 755 rays-connect-server-linux-amd64/rays-connect \
-     rays-connect-server-linux-amd64/rays-connect-run "$HOME/.local/bin/"
+   (
+     set -e
+     case "$(uname -m)" in
+       x86_64)  arch=amd64; checksums=SHA256SUMS-headless-linux.txt ;;
+       aarch64) arch=arm64; checksums=SHA256SUMS-headless-linux-arm64.txt ;;
+       *) echo "Use a Linux AMD64 or ARM64 host"; exit 1 ;;
+     esac
+     bundle="rays-connect-server-linux-$arch"
+     sha256sum -c "$checksums"
+     tar -xzf "$bundle.tar.gz"
+     install -d "$HOME/.local/bin" "$HOME/.config/rays-connect"
+     chmod 700 "$HOME/.config/rays-connect"
+     install -m 755 "$bundle/rays-connect" "$bundle/rays-connect-run" "$HOME/.local/bin/"
+   )
    export PATH="$HOME/.local/bin:$PATH"
    ```
 
