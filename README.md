@@ -1,32 +1,186 @@
 # Rays Connect
 
-Rays Connect includes a Rust tunnel engine, a server and administration API, and a Tauri client. Clients can connect through a local SOCKS5 proxy or through system VPN integration on supported platforms. A connection profile from a Rays server administrator is required.
+Rays Connect includes a Rust tunnel engine, a server and administration API, and a desktop and Android app. Clients use a local SOCKS5 proxy or system VPN integration on supported platforms.
 
-[Downloads](https://raysconnect.github.io/) · [Release history](https://github.com/RaysConnect/rays-connect/releases) · [Report an issue](https://github.com/RaysConnect/rays-connect/issues)
+## Download the latest release
 
-## Build and test
+Install a ready-to-run app from the [latest GitHub release](https://github.com/RaysConnect/rays-connect/releases/latest) or the [download site](https://raysconnect.github.io/).
 
-Install Rust, Node.js, and the dependencies for your platform. The lockfiles pin the Rust and npm dependencies used by the source release.
+| Platform | Release asset | Install |
+| --- | --- | --- |
+| macOS, Apple Silicon | [`rays-connect-macos-arm64.dmg`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-macos-arm64.dmg) | Open the DMG and drag Rays Connect to Applications. |
+| Linux, Debian-based AMD64 | [`rays-connect-linux-amd64.deb`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-linux-amd64.deb) | Run `sudo apt install ./rays-connect-linux-amd64.deb` in the download directory. |
+| Android, ARM64 phones | [`rays-connect-android-arm64.apk`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-android-arm64.apk) | Open the APK on your phone and follow the installation prompts. |
+
+Compare the installer's SHA-256 hash with [`SHA256SUMS.txt`](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS.txt). Use `shasum -a 256 <filename>` on macOS or `sha256sum <filename>` on Linux. Check the release notes for signing and upgrade details. Windows x64 and Linux ARM64 installers are available in [v1.1.0](https://github.com/RaysConnect/rays-connect/releases/tag/v1.1.0).
+
+To connect, open **Client**, choose **Import profile**, and load the profile from your server administrator. Alternatively, choose **Enroll this device** and enter the control origin, the one-time token, the server public key, and the policy public key if supplied. Get the keys through a trusted channel from your administrator. Choose a connection mode and connect. Apps that use SOCKS5 explicitly can point to `127.0.0.1:1080`. See the [connection and routing guide](docs/connection-modes-and-routing.md) for platform support and split routing.
+
+## Run a server
+
+### In the desktop app
+
+Use the downloaded desktop app for a local server. In **Settings**, enable **Add or activate a server**, then choose **Run a server on this device**. In the **Server** panel, enter a strong administrator password, keep a copy in your password manager, and select **Start local server**. While the app is running, the server listens on `127.0.0.1:8765` and stores its state in the app data directory. For a remote deployment, set the server's public origin to the HTTPS address clients will use and configure ingress below.
+
+### On a headless Linux server
+
+The current release assets are app installers. For headless Linux, use the standalone `rays-connect` CLI from [Build from source](#build-from-source). Run it as a dedicated, unprivileged user. The example uses that user's home directory and assumes that `rays-connect` is on its `PATH`.
+
+Generate a password once and keep it in a private file. The command refuses to overwrite an existing password.
 
 ```sh
+config_dir="$HOME/.config/rays-connect"
+state_dir="$HOME/.local/state/rays-connect"
+install -d -m 700 "$config_dir" "$state_dir"
+(umask 077; set -C; openssl rand -hex 32 > "$config_dir/admin-password")
+```
+
+Start the server in a shell as the service user. Replace `rays.example.com` with your own hostname. Omit `--public-base` for a loopback-only test.
+
+```sh
+(
+  IFS= read -r RAYS_ADMIN_PASSWORD < "$HOME/.config/rays-connect/admin-password" || exit 1
+  export RAYS_ADMIN_PASSWORD
+  exec rays-connect server \
+    --listen 127.0.0.1:8765 \
+    --state-dir "$HOME/.local/state/rays-connect" \
+    --public-base https://rays.example.com
+)
+```
+
+From another shell on that host, run `curl --fail http://127.0.0.1:8765/health`. Expect `ok`. For unattended operation, run the same startup command under your service manager with restart on failure and the same user, credential source, and state path. Back up the private state directory before moving or upgrading the server. It contains the database and identity keys used by existing clients. See the [container packaging guide](docs/container.md) if you deploy containers.
+
+## Manage a server from the app
+
+1. Get the administrator password from whoever operates the server. For your own server, use the password you entered in the desktop app or read the headless password file in a private session as the service user with `cat "$HOME/.config/rays-connect/admin-password"`. If you deploy through a secret manager, retrieve the secret configured as `RAYS_ADMIN_PASSWORD`.
+2. In **Settings**, enable **Add or activate a server**. Under **Control server origin**, enter the remote HTTPS origin, for example `https://rays.example.com`, or `http://127.0.0.1:8765` for a server on the same device. Choose **Save control origin**.
+3. Open **Overview**, **Users**, or **Devices** under **Administrator**. Sign in with the server password and enter the current authenticator code if the server is configured with `RAYS_ADMIN_TOTP_SEED`. Enable **Save password** on a trusted device if you want the app to remember it and secure credential storage is available.
+4. In **Users**, create a user for the device owner. Use the user's enrollment action to issue a one-time token or use the profile action to generate a connection profile. Share enrollment details or profiles through a private channel. In **Devices**, revoke a device when it should lose access.
+
+The enrollment token expires after ten minutes when issued from the app. It grants device enrollment. The administrator password grants server management. You can view the server's public keys at `/api/v1/server-info` and verify them against the values supplied by the operator.
+
+## Set up a domain and HTTPS
+
+Choose an ingress option for `rays.example.com`. This is the address clients use for enrollment and the app uses for management. Keep the Rays listener on loopback and use HTTPS for remote access.
+
+### Point a domain directly at a reverse proxy
+
+1. At your DNS provider, create an A record for `rays.example.com` pointing to the server's public IPv4 address. Add an AAAA record only if the proxy is reachable over IPv6.
+2. Run an HTTPS reverse proxy on the same host. For Caddy, allow inbound TCP 80 and 443 and use this Caddyfile. Caddy obtains the certificate and proxies requests, including WebSocket upgrades. [Caddy reverse proxy guide](https://caddyserver.com/docs/quick-starts/reverse-proxy)
+3. Set the Rays public base to `https://rays.example.com`, then test the HTTPS URL below from another device.
+
+```caddyfile
+rays.example.com {
+    reverse_proxy 127.0.0.1:8765
+}
+```
+
+```sh
+curl --fail https://rays.example.com/health
+```
+
+### Use a Cloudflare Tunnel from the dashboard
+
+1. Add your domain to Cloudflare and wait for the zone to show as active. If moving DNS, make sure your existing records are present and follow Cloudflare's nameserver migration steps. [Cloudflare DNS setup](https://developers.cloudflare.com/dns/zone-setups/full-setup/setup/)
+2. Create a remotely managed tunnel in **Networking → Tunnels**. Install `cloudflared` on the Rays host and start the connector using the tunnel's installation instructions. Keep the connector token private.
+3. Add a **Published application** route for `rays.example.com` with service URL `http://127.0.0.1:8765`. Cloudflare creates the tunnel DNS record. Set the same hostname as the Rays public base and test its HTTPS `/health` URL. [Cloudflare Tunnel setup](https://developers.cloudflare.com/tunnel/get-started/)
+
+### Let Rays manage the Cloudflare Tunnel and an optional Worker
+
+Use this workflow for a hostname that Rays will provision and manage. Leave it free of conflicting records. The CLI creates the tunnel and proxied DNS record, starts the connector, and persists the recovery files under its state directory.
+
+1. With an active zone, create a scoped API token with account-level tunnel write and zone-level DNS write and zone read permissions for that account and zone. To enable the Worker, include account-level **Workers Scripts Write**. Store the token in a private file readable by the Rays service user. Install `cloudflared` and confirm its absolute path with `command -v cloudflared`. [Cloudflare Tunnel API permissions](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel-api/) · [Workers subdomain permissions](https://developers.cloudflare.com/api/workers/subdomains/methods/update/)
+2. Save this example as `cloudflare.json` in the private configuration directory from the headless setup. Replace the IDs, hostname, and absolute paths. Give the config and token files mode `0600` and their enclosing directories mode `0700`.
+
+```json
+{
+  "account_id": "YOUR_ACCOUNT_ID",
+  "zone_id": "YOUR_ZONE_ID",
+  "hostname": "rays.example.com",
+  "api_token_file": "/home/rays/.config/rays-connect/cloudflare-api-token",
+  "cloudflared_binary": "/usr/local/bin/cloudflared",
+  "protocol": "http2",
+  "worker_bridge": true
+}
+```
+
+3. In the [headless startup command](#on-a-headless-linux-server), replace `--public-base https://rays.example.com` with `--cloudflare-config "$HOME/.config/rays-connect/cloudflare.json"`. Rays derives the public base from `hostname`. Set `worker_bridge` to `false` for a managed Tunnel alone.
+4. Check the tunnel hostname's `/health` URL. With the Worker enabled, find its `workers.dev` URL in Cloudflare's **Workers & Pages**, and check that URL's `/health` too. Keep the tunnel hostname as the primary control URL. Clients learn eligible Worker URLs through the signed policy and can use them as HTTPS transport endpoints. [Cloudflare workers.dev routing](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
+
+The Worker forwards only Rays health, API, and transport requests to the configured HTTPS origin. It carries the WebSocket and polling transports. Native raw TCP and QUIC use their own listeners. The app's **Administrator → Cloudflare** panel shows Worker accounts for servers running with managed Cloudflare ingress. Provider limits and terms apply. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
+
+## Run multihop
+
+In a two-hop setup, the client connects to a Rays entry server, which sends outbound traffic through a SOCKS5 gateway on the entry host. That gateway connects to a separate exit server.
+
+1. Set up an exit server and enroll the entry host as a device on it. Put that device's profile on the entry host as a private file. As the entry service user, run a second Rays CLI in client mode to create a loopback gateway. An existing operator-managed SOCKS5 gateway can also serve this role.
+
+   ```sh
+   rays-connect client --profile "$HOME/.config/rays-connect/exit.rays" \
+     --listen 127.0.0.1:1081
+   ```
+
+2. Add the following arguments to the entry server's startup command. Replace the check URL with a trusted HTTPS endpoint that returns the caller's IP as plain text, and replace the example IP with your exit's public IP.
+
+   ```sh
+   --egress-socks 127.0.0.1:1081 \
+   --egress-check-url https://check.example.net/ip \
+   --egress-expect-ip 192.0.2.10
+   ```
+
+3. Connect a client to the **entry** server. From the client device, confirm the expected exit IP through the local proxy, using the same check URL. The entry server removes a gateway from rotation when its checks fail. If all gateways fail, traffic through the entry fails closed.
+
+   ```sh
+   curl --fail --socks5-hostname 127.0.0.1:1080 https://check.example.net/ip
+   ```
+
+The same startup command accepts up to eight loopback `--egress-socks` addresses. Multiple gateways require an HTTPS check. Use `--egress-doh` to send DNS lookups through the chosen gateway, and enable `--egress-udp` only with a gateway that supports SOCKS5 UDP ASSOCIATE. Keep the exit profile pointed at the exit server so the route cannot loop back through the entry. Client direct-routing rules can bypass the tunnel for matching destinations.
+
+## Use Rays in a development workflow
+
+- **Proxy an application.** Connect with the installed app in SOCKS5 mode or run `rays-connect client --profile ./device.rays --listen 127.0.0.1:1080`. Use `curl --socks5-hostname 127.0.0.1:1080 https://example.com/` to test proxy-side name resolution and an HTTPS request.
+- **Test a profile.** Run `rays-connect probe --profile ./device.rays --all --table` to verify the configured transports. See the [transport selection guide](docs/transport-selection.md) and [server catalog guide](docs/catalog.md).
+- **Integrate with the API.** Start with `GET /health` and `GET /api/v1/server-info`. Administrative routes use an administrator session obtained through `POST /api/v1/login`. See the [control API routes](crates/rays-control/src/lib.rs) for inputs and behavior. Use a disposable loopback server and state directory when developing against the API.
+- **Find the code.** [`crates/rays-cli`](crates/rays-cli) contains the CLI, [`crates/rays-runtime`](crates/rays-runtime) runs the server, [`crates/rays-network`](crates/rays-network) implements tunnels and SOCKS, and [`apps/rays`](apps/rays) contains the Tauri app. See the [app development notes](apps/rays/README.md).
+
+## Reporting issues
+
+[Open an issue](https://github.com/RaysConnect/rays-connect/issues) with the version, platform, connection mode, and a redacted error message. Include whether `/health` works locally and externally when reporting ingress problems. Keep profiles, passwords, tokens, and signing keys private.
+
+## License
+
+Rays Connect is licensed under the [GNU General Public License, version 3](LICENSE), or any later version. Third-party components retain their own license terms and notices.
+
+## Build from source
+
+Install Rust, Node.js, and the dependencies for your platform. The lockfiles pin Rust and npm dependencies. To build a specific release, check out its corresponding source revision.
+
+```sh
+git clone https://github.com/RaysConnect/rays-connect.git
+cd rays-connect
 cargo test --workspace --locked
 cargo build --release --locked -p rays-cli
+```
+
+The headless binary is `target/release/rays-connect` on Linux and macOS. To install it for the current user, run:
+
+```sh
+install -d "$HOME/.local/bin"
+install -m 755 target/release/rays-connect "$HOME/.local/bin/rays-connect"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+To work on the app, run the following from the repository root:
+
+```sh
 cd apps/rays
 npm ci
 npm test
 npm run build
+npm run tauri -- dev
 ```
 
 - **macOS** requires Xcode command-line tools. From `apps/rays`, run `npm run tauri -- build --bundles app,dmg`.
 - **Linux** requires WebKitGTK 4.1 development headers, GTK 3, libayatana-appindicator, librsvg, and OpenSSL development headers. From `apps/rays`, run `npm run tauri -- build --bundles deb`.
 - **Android** requires Java 21, Android SDK 36, NDK `28.2.13676358`, and Rust target `aarch64-linux-android`. From `apps/rays`, run `npm run android:init` and `npm run tauri -- android build --target aarch64 --apk --ci`. Use your own signing identity for builds you distribute.
-
-The [application documentation](apps/rays/README.md) covers development. The [connection and routing guide](docs/connection-modes-and-routing.md) explains how the client handles traffic.
-
-## Reporting issues
-
-Include the version, platform, connection mode, and a redacted error message. Keep profiles, enrollment tokens, and signing keys private.
-
-## License
-
-Rays Connect is licensed under the [GNU General Public License, version 3](LICENSE), or any later version. Third-party components retain their own license terms and notices.
+- **Windows** setup and MSI and setup EXE packaging are covered in the [Windows installer guide](docs/windows-installer.md).
