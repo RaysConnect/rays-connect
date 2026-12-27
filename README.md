@@ -4,15 +4,16 @@ Rays Connect includes a Rust tunnel engine, a server and administration API, and
 
 ## Download the latest release
 
-Install a ready-to-run app from the [latest GitHub release](https://github.com/RaysConnect/rays-connect/releases/latest) or the [download site](https://raysconnect.github.io/).
+Download a ready-to-run app or headless server from the [latest GitHub release](https://github.com/RaysConnect/rays-connect/releases/latest). App installers are also on the [download site](https://raysconnect.github.io/).
 
 | Platform | Release asset | Install |
 | --- | --- | --- |
+| Headless Linux, AMD64 | [`rays-connect-server-linux-amd64.tar.gz`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-server-linux-amd64.tar.gz) | Extract the CLI and [configure it in your browser](https://raysconnect.github.io/server-config.html). |
 | macOS, Apple Silicon | [`rays-connect-macos-arm64.dmg`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-macos-arm64.dmg) | Open the DMG and drag Rays Connect to Applications. |
 | Linux, Debian-based AMD64 | [`rays-connect-linux-amd64.deb`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-linux-amd64.deb) | Run `sudo apt install ./rays-connect-linux-amd64.deb` in the download directory. |
 | Android, ARM64 phones | [`rays-connect-android-arm64.apk`](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-android-arm64.apk) | Open the APK on your phone and follow the installation prompts. |
 
-Compare the installer's SHA-256 hash with [`SHA256SUMS.txt`](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS.txt). Use `shasum -a 256 <filename>` on macOS or `sha256sum <filename>` on Linux. Check the release notes for signing and upgrade details. Windows x64 and Linux ARM64 installers are available in [v1.1.0](https://github.com/RaysConnect/rays-connect/releases/tag/v1.1.0).
+Verify the server archive with [`SHA256SUMS-headless-linux.txt`](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS-headless-linux.txt). Compare each app installer's SHA-256 hash with [`SHA256SUMS.txt`](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS.txt). Use `shasum -a 256 <filename>` on macOS or `sha256sum <filename>` on Linux. Check the release notes for signing and upgrade details. Windows x64 and Linux ARM64 installers are available in [v1.1.0](https://github.com/RaysConnect/rays-connect/releases/tag/v1.1.0).
 
 To connect, open **Client**, choose **Import profile**, and load the profile from your server administrator. Alternatively, choose **Enroll this device** and enter the control origin, the one-time token, the server public key, and the policy public key if supplied. Get the keys through a trusted channel from your administrator. Choose a connection mode and connect. Apps that use SOCKS5 explicitly can point to `127.0.0.1:1080`. See the [connection and routing guide](docs/connection-modes-and-routing.md) for platform support and split routing.
 
@@ -24,7 +25,36 @@ Use the downloaded desktop app for a local server. In **Settings**, enable **Add
 
 ### On a headless Linux server
 
-The current release assets are app installers. For headless Linux, use the standalone `rays-connect` CLI from [Build from source](#build-from-source). Run it as a dedicated, unprivileged user. The example uses that user's home directory and assumes that `rays-connect` is on its `PATH`.
+Download the [Linux AMD64 server archive](https://github.com/RaysConnect/rays-connect/releases/latest/download/rays-connect-server-linux-amd64.tar.gz) and its [checksum file](https://github.com/RaysConnect/rays-connect/releases/latest/download/SHA256SUMS-headless-linux.txt). Run the setup as a dedicated, unprivileged user. The CLI requires glibc 2.28 or newer. The JSON launcher requires Python 3.9 or newer.
+
+1. Open the [Rays Connect server configuration builder](https://raysconnect.github.io/server-config.html). Download `server.json` and, for managed Cloudflare, download `cloudflare.json` too. The builder keeps your settings in the browser. Keep passwords and API tokens on the server.
+2. On the server, verify and unpack the archive, then install the CLI and launcher.
+
+   ```sh
+   sha256sum -c SHA256SUMS-headless-linux.txt
+   tar -xzf rays-connect-server-linux-amd64.tar.gz
+   install -d "$HOME/.local/bin" "$HOME/.config/rays-connect"
+   chmod 700 "$HOME/.config/rays-connect"
+   install -m 755 rays-connect-server-linux-amd64/rays-connect \
+     rays-connect-server-linux-amd64/rays-connect-run "$HOME/.local/bin/"
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
+
+3. Copy the downloaded JSON files to the server. From the directory holding those files, install `server.json` and, if you downloaded it, `cloudflare.json`.
+
+   ```sh
+   install -m 600 server.json "$HOME/.config/rays-connect/server.json"
+   if [ -f cloudflare.json ]; then
+     install -m 600 cloudflare.json "$HOME/.config/rays-connect/cloudflare.json"
+   fi
+   rays-connect-run
+   ```
+
+The launcher creates `~/.config/rays-connect/admin-password` with a random password on first start and reuses it on subsequent starts. From a second shell on the server, run `curl --fail http://127.0.0.1:8765/health`, using your chosen port. Expect `ok`. Edit the JSON and restart to apply changes. For unattended operation, run `rays-connect-run` under your service manager with the service user's configuration and `PATH`. Use `--binary` for a CLI installed outside that path or `--config` to select a different JSON file.
+
+### Run the CLI directly
+
+Use the same downloaded binary with flags if you configure the server through a service manager or want to use it without the Python tool. The example assumes that `rays-connect` is on the service user's `PATH`.
 
 Generate a password once and keep it in a private file. The command refuses to overwrite an existing password.
 
@@ -48,7 +78,7 @@ Start the server in a shell as the service user. Replace `rays.example.com` with
 )
 ```
 
-From another shell on that host, run `curl --fail http://127.0.0.1:8765/health`. Expect `ok`. For unattended operation, run the same startup command under your service manager with restart on failure and the same user, credential source, and state path. Back up the private state directory before moving or upgrading the server. It contains the database and identity keys used by existing clients. See the [container packaging guide](docs/container.md) if you deploy containers.
+From another shell on that host, run `curl --fail http://127.0.0.1:8765/health`. Expect `ok`. Back up the private state directory before moving or upgrading the server. It contains the database and identity keys used by existing clients. See the [container packaging guide](docs/container.md) if you deploy containers.
 
 ## Manage a server from the app
 
@@ -67,7 +97,7 @@ Choose an ingress option for `rays.example.com`. This is the address clients use
 
 1. At your DNS provider, create an A record for `rays.example.com` pointing to the server's public IPv4 address. Add an AAAA record only if the proxy is reachable over IPv6.
 2. Run an HTTPS reverse proxy on the same host. For Caddy, allow inbound TCP 80 and 443 and use this Caddyfile. Caddy obtains the certificate and proxies requests, including WebSocket upgrades. [Caddy reverse proxy guide](https://caddyserver.com/docs/quick-starts/reverse-proxy)
-3. Set the Rays public base to `https://rays.example.com`, then test the HTTPS URL below from another device.
+3. Set `public_base` in the server configuration or pass `--public-base https://rays.example.com` to the CLI. Restart Rays and test the HTTPS URL below from another device.
 
 ```caddyfile
 rays.example.com {
@@ -87,7 +117,7 @@ curl --fail https://rays.example.com/health
 
 ### Let Rays manage the Cloudflare Tunnel and an optional Worker
 
-Use this workflow for a hostname that Rays will provision and manage. Leave it free of conflicting records. The CLI creates the tunnel and proxied DNS record, starts the connector, and persists the recovery files under its state directory.
+Use this workflow for a hostname that Rays will provision and manage. Leave it free of conflicting records. The CLI creates the tunnel and proxied DNS record, starts the connector, and persists the recovery files under its state directory. The web builder exports the Cloudflare config when you choose **Managed Cloudflare**. The steps below cover token setup and manual configuration.
 
 1. With an active zone, create a scoped API token with account-level tunnel write and zone-level DNS write and zone read permissions for that account and zone. To enable the Worker, include account-level **Workers Scripts Write**. Store the token in a private file readable by the Rays service user. Install `cloudflared` and confirm its absolute path with `command -v cloudflared`. [Cloudflare Tunnel API permissions](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel-api/) · [Workers subdomain permissions](https://developers.cloudflare.com/api/workers/subdomains/methods/update/)
 2. Save this example as `cloudflare.json` in the private configuration directory from the headless setup. Replace the IDs, hostname, and absolute paths. Give the config and token files mode `0600` and their enclosing directories mode `0700`.
@@ -104,7 +134,7 @@ Use this workflow for a hostname that Rays will provision and manage. Leave it f
 }
 ```
 
-3. In the [headless startup command](#on-a-headless-linux-server), replace `--public-base https://rays.example.com` with `--cloudflare-config "$HOME/.config/rays-connect/cloudflare.json"`. Rays derives the public base from `hostname`. Set `worker_bridge` to `false` for a managed Tunnel alone.
+3. In the [direct CLI startup command](#run-the-cli-directly), replace `--public-base https://rays.example.com` with `--cloudflare-config "$HOME/.config/rays-connect/cloudflare.json"`. Rays derives the public base from `hostname`. Set `worker_bridge` to `false` for a managed Tunnel alone.
 4. Check the tunnel hostname's `/health` URL. With the Worker enabled, find its `workers.dev` URL in Cloudflare's **Workers & Pages**, and check that URL's `/health` too. Keep the tunnel hostname as the primary control URL. Clients learn eligible Worker URLs through the signed policy and can use them as HTTPS transport endpoints. [Cloudflare workers.dev routing](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
 
 The Worker forwards only Rays health, API, and transport requests to the configured HTTPS origin. It carries the WebSocket and polling transports. Native raw TCP and QUIC use their own listeners. The app's **Administrator → Cloudflare** panel shows Worker accounts for servers running with managed Cloudflare ingress. Provider limits and terms apply. [Cloudflare Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
@@ -120,7 +150,7 @@ In a two-hop setup, the client connects to a Rays entry server, which sends outb
      --listen 127.0.0.1:1081
    ```
 
-2. Add the following arguments to the entry server's startup command. Replace the check URL with a trusted HTTPS endpoint that returns the caller's IP as plain text, and replace the example IP with your exit's public IP.
+2. Enter the gateway, check URL, and expected IP in the configuration builder or set `egress_socks`, `egress_check_url`, and `egress_expect_ip` in `server.json`. For direct CLI startup, add the following flags. Replace the check URL with a trusted HTTPS endpoint that returns the caller's IP as plain text, and replace the example IP with your exit's public IP.
 
    ```sh
    --egress-socks 127.0.0.1:1081 \
@@ -147,10 +177,6 @@ The same startup command accepts up to eight loopback `--egress-socks` addresses
 
 [Open an issue](https://github.com/RaysConnect/rays-connect/issues) with the version, platform, connection mode, and a redacted error message. Include whether `/health` works locally and externally when reporting ingress problems. Keep profiles, passwords, tokens, and signing keys private.
 
-## License
-
-Rays Connect is licensed under the [GNU General Public License, version 3](LICENSE), or any later version. Third-party components retain their own license terms and notices.
-
 ## Build from source
 
 Install Rust, Node.js, and the dependencies for your platform. The lockfiles pin Rust and npm dependencies. To build a specific release, check out its corresponding source revision.
@@ -167,6 +193,7 @@ The headless binary is `target/release/rays-connect` on Linux and macOS. To inst
 ```sh
 install -d "$HOME/.local/bin"
 install -m 755 target/release/rays-connect "$HOME/.local/bin/rays-connect"
+install -m 755 scripts/rays-connect-configure.py "$HOME/.local/bin/rays-connect-run"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -184,3 +211,7 @@ npm run tauri -- dev
 - **Linux** requires WebKitGTK 4.1 development headers, GTK 3, libayatana-appindicator, librsvg, and OpenSSL development headers. From `apps/rays`, run `npm run tauri -- build --bundles deb`.
 - **Android** requires Java 21, Android SDK 36, NDK `28.2.13676358`, and Rust target `aarch64-linux-android`. From `apps/rays`, run `npm run android:init` and `npm run tauri -- android build --target aarch64 --apk --ci`. Use your own signing identity for builds you distribute.
 - **Windows** setup and MSI and setup EXE packaging are covered in the [Windows installer guide](docs/windows-installer.md).
+
+## License
+
+Rays Connect is licensed under the [GNU General Public License, version 3](LICENSE), or any later version. Third-party components retain their own license terms and notices.
