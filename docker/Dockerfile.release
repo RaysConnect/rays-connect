@@ -1,0 +1,12 @@
+# Build context is produced by scripts/package-container.sh, containing only
+# the Linux release binary and public web assets.
+FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin rays \
+    && mkdir -p /var/lib/rays /opt/rays/web \
+    && chown -R rays:rays /var/lib/rays \
+    && chmod 0700 /var/lib/rays
+COPY --chmod=0755 rays-connect /usr/local/bin/rays-connect
+COPY web/ /opt/rays/web/
+USER 10001:10001
+WORKDIR /var/lib/rays
+ENTRYPOINT ["/usr/local/bin/rays-connect", "server", "--listen", "127.0.0.1:8765", "--state-dir", "/var/lib/rays", "--web-dir", "/opt/rays/web"]

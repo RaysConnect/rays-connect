@@ -1,0 +1,23 @@
+[package]
+name = "rays-android-vpn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[patch.crates-io]
+tun2proxy = { path = "vendor/tun2proxy" }
+ipstack = { path = "vendor/ipstack" }
+
+[dependencies]
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+tun = { version = "=0.8.14", features = ["async"] }
+tun2proxy = { version = "=0.8.3", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

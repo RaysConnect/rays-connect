@@ -1,0 +1,37 @@
+[package]
+name = "rays-windows-vpn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "rays-windows-vpn"
+path = "src/main.rs"
+required-features = ["bridge"]
+
+[features]
+default = []
+bridge = ["dep:tokio", "dep:tokio-util", "dep:tun", "dep:tun2proxy", "dep:windows-sys", "dep:hickory-proto"]
+
+[patch.crates-io]
+ipstack = { path = "../rays-android-vpn/vendor/ipstack" }
+tun2proxy = { path = "../rays-android-vpn/vendor/tun2proxy" }
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", optional = true, features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "time"] }
+tokio-util = { version = "0.7", optional = true, features = ["rt"] }
+tun = { version = "=0.8.14", optional = true, features = ["async"] }
+tun2proxy = { version = "=0.8.3", optional = true, default-features = false }
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+base64 = "0.22"
+hickory-proto = { version = "0.26.4", optional = true }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_System_Pipes", "Win32_System_Console"] }
+
+[profile.dev]
+debug = 0

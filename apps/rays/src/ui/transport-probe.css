@@ -1,0 +1,76 @@
+.transport-test {
+  min-width: 0;
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  color: var(--text);
+  font-size: 11px;
+}
+.transport-test button {
+  display: inline-flex;
+  gap: 7px;
+  justify-content: center;
+  align-items: center;
+  min-height: 34px;
+  border: 1px solid var(--selection-line);
+  border-radius: 9px;
+  background: var(--selection-bg);
+  padding: 6px 10px;
+  color: var(--selection-text);
+  font-weight: 650;
+}
+.transport-test button:disabled { opacity: .63; cursor: default; }
+.transport-test button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.transport-test .test-trigger { width: 100%; }
+.transport-test .test-cancel { width: 100%; margin-top: 6px; background: transparent; }
+.transport-test .test-speed {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  margin-top: 5px;
+  cursor: pointer;
+}
+.transport-test .test-speed input {
+  appearance: auto;
+  accent-color: var(--cyan);
+  width: 14px;
+  height: 14px;
+  flex: none;
+  margin: 0;
+  padding: 0;
+}
+.transport-test p { margin: 7px 0 0; color: var(--muted); line-height: 1.55; }
+.transport-test table {
+  width: 100%;
+  margin: 10px 0;
+  border-collapse: collapse;
+  table-layout: fixed;
+  white-space: normal;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.profile-card .transport-test :is(td, th) {
+  width: auto;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 500;
+  line-height: 1.4;
+  border-bottom: 1px solid var(--line);
+  padding: 7px 2px;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+.profile-card .transport-test th:first-child { width: 42%; text-align: start; }
+.profile-card .transport-test thead th { color: var(--muted); font-size: 10px; }
+.transport-test th bdi { display: block; }
+.transport-test th bdi + bdi { font-size: 10px; color: var(--muted); font-weight: 400; }
+.transport-test th span { display: flex; align-items: center; gap: 2px; font-size: 10px; font-weight: 500; }
+.transport-test .recommended { color: var(--selection-text); background: var(--selection-bg); }
+.transport-test .test-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.transport-test .test-actions button { flex: 1 1 100px; }
+@media (prefers-reduced-motion: no-preference) {
+  .transport-test[aria-busy=true] .test-trigger svg { animation: rays-probing 1s linear infinite; }
+  @keyframes rays-probing { to { transform: rotate(360deg); } }
+}

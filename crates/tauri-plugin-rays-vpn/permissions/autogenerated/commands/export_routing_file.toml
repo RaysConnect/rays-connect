@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-export-routing-file"
+description = "Enables the export_routing_file command without any pre-configured scope."
+commands.allow = ["export_routing_file"]
+
+[[permission]]
+identifier = "deny-export-routing-file"
+description = "Denies the export_routing_file command without any pre-configured scope."
+commands.deny = ["export_routing_file"]

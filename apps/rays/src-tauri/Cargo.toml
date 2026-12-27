@@ -1,0 +1,69 @@
+[package]
+name = "rays-connect"
+version = "1.1.1"
+description = "Rays Connect desktop client"
+authors = ["Rays"]
+edition = "2021"
+
+[build-dependencies]
+sha2 = "0.10"
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+sha2 = "0.10"
+rays-network = { path = "../../../crates/rays-network" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-opener = "2"
+url = "2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2.13.1", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+rays-runtime = { path = "../../../crates/rays-runtime" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tauri-plugin-rays-vpn = { path = "../../../crates/tauri-plugin-rays-vpn" }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
+
+[lib]
+name = "rays_connect_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[patch.crates-io]
+tun2proxy = { path = "../../../crates/rays-android-vpn/vendor/tun2proxy" }
+ipstack = { path = "../../../crates/rays-android-vpn/vendor/ipstack" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "blocking"] }
+security-framework = "3.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+base64 = "0.22"
+rays-windows-vpn = { path = "../../../crates/rays-windows-vpn" }
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
+uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Registry"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }

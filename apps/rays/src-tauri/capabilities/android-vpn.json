@@ -1,0 +1,1 @@
+{"identifier":"android-vpn","description":"Android system VPN permission for the Rays VPN service","windows":["main"],"platforms":["android"],"permissions":["rays-vpn:default"]}

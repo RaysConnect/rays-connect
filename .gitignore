@@ -1,0 +1,22 @@
+target
+target/
+.tree
+.DS_Store
+node_modules/
+dist/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!*.example
+*.rays
+apps/rays/src-tauri/gen/
+rays-state/
+*.key
+
+*.tsbuildinfo
+.artifacts/
+
+# Built and hashed by the macOS app build script
+/apps/rays/src-tauri/resources/rays-macos-vpn
