@@ -253,7 +253,7 @@ async fn serve_streams(
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = listener.accept() => {
+            accepted = crate::accept::retry(|| listener.accept()) => {
                 let (socket, _) = accepted?;
                 if tasks.len() >= MAX_PENDING_HANDSHAKES { drop(socket); continue; }
                 let server = server.clone();

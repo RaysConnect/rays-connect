@@ -1,4 +1,5 @@
 //! Rays' transport-independent engine. Production qualification is tracked separately.
+mod accept;
 mod buffer_budget;
 pub mod carrier;
 pub mod catalog;

@@ -225,7 +225,7 @@ async fn run_listener(
         tokio::select! {
          _=cancel.cancelled()=>break,
          done=tasks.join_next(),if !tasks.is_empty()=>{let _=done;},
-         _ = tokio::time::sleep_until(due), if measurements.is_empty() && (!qualified || profile.manual_endpoint.is_none() || profile.policy.is_some()) => {
+         _ = tokio::time::sleep_until(due), if measurements.is_empty() => {
              let candidate = profile.clone();
              let checkpoint = checkpoint.clone();
              let pool = pool.clone();
@@ -261,7 +261,7 @@ async fn run_listener(
              // Stop accepting at capacity. The OS backlog provides bounded
              // admission waiting instead of silently resetting accepted sockets.
              let permit = limit.clone().acquire_owned().await?;
-             let (socket, _) = listener.accept().await?;
+             let (socket, _) = crate::accept::retry(|| listener.accept()).await?;
              Ok::<_,anyhow::Error>((socket,permit))
          } => {
              let (socket, permit) = connection?;
@@ -641,17 +641,26 @@ impl CarrierPool {
             .await
             .ok_or_else(|| anyhow!("no live carrier"))?;
         let begin = Instant::now();
-        timeout(Duration::from_secs(3), async {
+        let result = timeout(Duration::from_secs(3), async {
             let mut session = Session {
                 link: peer.open().await?,
                 cipher: Cipher::multiplexed(),
-                receive_deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+                // The outer timeout bounds the entire probe, including open.
+                receive_deadline: tokio::time::Instant::now() + Duration::from_secs(35),
             };
             session.send(&Frame::Probe).await?;
             ensure!(matches!(session.recv().await?, Frame::Pong), "probe failed");
             Ok::<_, anyhow::Error>(begin.elapsed())
         })
-        .await?
+        .await;
+        if result.is_err() {
+            // A silent peer can still be TCP-open. The next qualification
+            // must use another shard or reconnect to the same approved host.
+            // A prompt rejection (e.g. no healthy exit) is not a timeout.
+            peer.drain();
+            crate::diagnostics::record(0, "carrier_probe_timeout");
+        }
+        result?
     }
 
     async fn setup_budget(&self, profile: &Profile, endpoint: &Endpoint) -> Duration {
@@ -1890,6 +1899,18 @@ mod long_lived_stream_tests {
         )
         .await
         .is_err());
+        // Only the original TCP connection is silent. New handshakes to the
+        // same pinned endpoint work, even before the old HTTP/2 heartbeat dies.
+        let (_, reachable) = timeout(Duration::from_secs(5), qualify_candidates(&manual, &pool))
+            .await
+            .map_err(|_| anyhow!("qualification retried the same silent carrier"))?;
+        assert!(reachable);
+        let recovered = timeout(
+            Duration::from_secs(1),
+            open_session(&manual, "127.0.0.1", target.local_addr()?.port(), &pool),
+        )
+        .await??;
+        assert_eq!(recovered.3, slow.id);
         // A stalled peer is no longer a viable backup for the last good route.
         assert_eq!(
             pool.setup_budget(&profile, &good).await,

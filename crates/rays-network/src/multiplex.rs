@@ -35,6 +35,7 @@ const STREAM_WINDOW: u32 = 256 * 1024;
 pub(crate) struct Client {
     sender: Arc<Mutex<h2::client::SendRequest<Bytes>>>,
     cancel: CancellationToken,
+    draining: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Client {
     pub(crate) async fn start(
@@ -78,10 +79,17 @@ impl Client {
         Ok(Self {
             sender: Arc::new(Mutex::new(sender)),
             cancel,
+            draining: Arc::default(),
         })
     }
+    // Stop opening streams on this generation only. Existing streams keep
+    // their handles until they finish or the connection heartbeat expires.
+    pub(crate) fn drain(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     pub(crate) fn is_closed(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancel.is_cancelled() || self.draining.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub(crate) async fn open(&self) -> Result<Link> {
         ensure!(!self.is_closed(), "multiplex carrier closed");
@@ -330,6 +338,7 @@ mod tests {
         let peer = Client {
             sender: Arc::new(Mutex::new(sender)),
             cancel: cancel.clone(),
+            draining: Arc::default(),
         };
         let mut link = tokio::time::timeout(Duration::from_secs(1), peer.open()).await??;
         link.send(vec![1, 2, 3]).await?;
