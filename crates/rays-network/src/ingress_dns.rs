@@ -61,7 +61,7 @@ pub async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     if let Some(addresses) = pinned(host, port) {
         return Ok(addresses);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if crate::mac_egress::has_context() {
         return crate::mac_egress::resolve(host, port)
             .await
@@ -103,7 +103,7 @@ pub fn http(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
             builder = builder.resolve_to_addrs(host, &addresses);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Ok(Some(context)) = crate::mac_egress::context() {
         builder = builder
             .interface(&context.interface)
@@ -113,13 +113,25 @@ pub fn http(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 }
 
 pub async fn connect_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         crate::mac_egress::carrier_tcp(address).await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         tokio::net::TcpStream::connect(address).await
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct PhysicalResolver;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl reqwest::dns::Resolve for PhysicalResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = lookup(name.as_str(), 0).await?;
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 
@@ -257,17 +269,5 @@ mod tests {
         assert!(crate::carrier::connect(&endpoint).await.is_err());
         tls_server.await.unwrap();
         clear();
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct PhysicalResolver;
-#[cfg(target_os = "linux")]
-impl reqwest::dns::Resolve for PhysicalResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let addresses = lookup(name.as_str(), 0).await?;
-            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
-        })
     }
 }

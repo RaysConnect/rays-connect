@@ -394,6 +394,8 @@ html[data-theme=light] .toast.toast-error{background:#fff1e8;border-color:#dfae9
 .worker-identity small {display:block;color:var(--muted);font-size:10px;overflow-wrap:anywhere;}
 .worker-actions {gap:2px;flex-shrink:0;}
 .worker-actions .icon-button {width:30px;height:30px;}
+.worker-enabled {font-size:12px;gap:12px;}
+.worker-state.disabled {color:var(--muted);}
 .worker-state-line {gap:10px;flex-wrap:wrap;}
 .worker-state {display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;}
 .worker-dot {display:inline-block;width:6px;height:6px;border-radius:50%;background:#9ba7ad;flex-shrink:0;}
@@ -455,3 +457,9 @@ html[data-theme=light] .toast.toast-error{background:#fff1e8;border-color:#dfae9
 .picker-trigger>svg,.picker-option>svg{flex-shrink:0}
 .picker-option{min-height:44px;line-height:1.4}
 .picker-option>span{min-width:0;overflow-wrap:anywhere}
+.warp-routing { grid-column: 1 / -1; }
+.warp-routing form { display: grid; gap: 12px; }
+.warp-routing label { display: grid; gap: 8px; }
+.warp-routing .warp-toggle { display: flex; align-items: center; gap: 10px; }
+.warp-routing textarea { width: 100%; box-sizing: border-box; padding: 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: inherit; font: inherit; resize: vertical; }
+.warp-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }

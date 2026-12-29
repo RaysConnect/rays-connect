@@ -258,3 +258,20 @@ test('control requests use the supplied native transport and retain auth and sta
   assert.equal(calls[0].init.method, 'PUT');
   await assert.rejects(logic.apiRequest('https://admin.example', '/users', {}, null, async () => new Response('error code: 1027', {status:429})), e => e.code === 'cloudflare_daily_limit');
 });
+
+
+test('expired authenticated sessions notify recovery once without replaying writes', async () => {
+  const expired = []; let calls = 0;
+  const fetcher = async () => { calls++; return new Response('', { status: 401 }); };
+  await assert.rejects(logic.apiRequest('https://example.test', '/users', { method: 'POST', body: '{}' }, 'expired-session', fetcher, token => expired.push(token)), error => error.status === 401);
+  assert.deepEqual(expired, ['expired-session']);
+  assert.equal(calls, 1);
+});
+
+test('login failures and authorization denial do not trigger session recovery', async () => {
+  let expired = 0;
+  for (const [token, status] of [[null, 401], ['valid-session', 403], ['valid-session', 503]]) {
+    await assert.rejects(logic.apiRequest('https://example.test', '/login', {}, token, async () => new Response('', { status }), () => expired++));
+  }
+  assert.equal(expired, 0);
+});

@@ -11,6 +11,7 @@ data-encoding = "2.9"
 ed25519-dalek = "3"
 hmac = "0.12"
 hex = "0.4"
+ipnet = "2"
 libc = "0.2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

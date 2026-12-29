@@ -18,6 +18,7 @@ pub struct EgressContext {
 }
 
 pub async fn activate(
+    state: &super::ClientState,
     app: &tauri::AppHandle,
     urls: Vec<String>,
     rules: RoutingRules,
@@ -27,20 +28,44 @@ pub async fn activate(
         .resource_dir()
         .map_err(|_| "Packaged VPN resources are unavailable")?
         .join("rays-macos-vpn");
-    let app = app.clone();
-    tokio::task::spawn_blocking(move || prepare_and_authorize(&app, helper, urls, rules))
+    let owned_app = app.clone();
+    let prepared = tokio::task::spawn_blocking(move || prepare(&owned_app, helper, urls, rules))
         .await
-        .map_err(|_| "VPN setup task failed")?
+        .map_err(|_| "VPN setup task failed")??;
+    let context = prepared.context.clone();
+    // Existing SOCKS carriers predate the captured physical interface. Replace
+    // them before installing routes so they cannot follow the new TUN default.
+    let result = async {
+        let previous = state.inner.lock().await.handle.take();
+        if let Some(handle) = previous {
+            handle.stop().await.map_err(|error| error.to_string())?;
+        }
+        super::connect_client(state, app).await?;
+        tokio::task::spawn_blocking(move || {
+            preflight()?;
+            authorize(&prepared.helper, &prepared.args)
+        }).await.map_err(|_| "VPN authorization task failed")?
+    }.await;
+    if result.is_err() {
+        rays_network::mac_egress::clear_context();
+    }
+    result?;
+    Ok(context)
 }
 
-fn prepare_and_authorize(
+struct PreparedVpn {
+    helper: PathBuf,
+    args: Vec<String>,
+    context: Option<EgressContext>,
+}
+
+fn prepare(
     app: &tauri::AppHandle,
     helper: PathBuf,
     urls: Vec<String>,
     rules: RoutingRules,
-) -> Result<Option<EgressContext>, String> {
+) -> Result<PreparedVpn, String> {
     verify_helper(&helper)?;
-    preflight()?;
     let peers = ingress_addresses(app, &urls)?;
     let direct_routes = macos_direct_routes(&rules)?;
     let virtual_dns = uses_virtual_dns(&rules);
@@ -105,13 +130,7 @@ fn prepare_and_authorize(
         unsafe { libc::getgid() }.to_string(),
     ]);
     args.insert(0, "install".into());
-    if let Err(error) = authorize(&helper, &args) {
-        if egress_context.is_some() {
-            rays_network::mac_egress::clear_context();
-        }
-        return Err(error);
-    }
-    Ok(egress_context)
+    Ok(PreparedVpn { helper, args, context: egress_context })
 }
 
 pub fn persist_egress_context(

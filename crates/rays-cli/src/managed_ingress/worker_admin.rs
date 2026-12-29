@@ -34,6 +34,7 @@ struct Account {
     analytics: Option<PathBuf>,
     limit: Option<u64>,
     primary: bool,
+    enabled: bool,
 }
 
 pub struct WorkerAdmin {
@@ -78,6 +79,7 @@ impl WorkerAdmin {
                 analytics: self.config.worker_analytics_token_file.clone(),
                 limit: self.config.worker_daily_limit,
                 primary: true,
+                enabled: self.config.worker_enabled,
             });
         }
         accounts.extend(self.config.worker_accounts.iter().map(|a| Account {
@@ -87,6 +89,7 @@ impl WorkerAdmin {
             analytics: a.analytics_token_file.clone(),
             limit: a.daily_limit,
             primary: false,
+            enabled: a.enabled,
         }));
         accounts
     }
@@ -139,10 +142,15 @@ impl WorkerAdmin {
                 .iter()
                 .map(|account| {
                     let origin = self.origin(account);
-                    let (state, checked_at, retry_at) = origin
-                        .as_ref()
-                        .map(|u| self.pool.status(u))
-                        .unwrap_or(("unavailable".into(), None, None));
+                    let (state, checked_at, retry_at) = if !account.enabled {
+                        ("disabled".into(), None, None)
+                    } else {
+                        origin.as_ref().map(|u| self.pool.status(u)).unwrap_or((
+                            "unavailable".into(),
+                            None,
+                            None,
+                        ))
+                    };
                     let usage = self.usage.get(&account.id).filter(|u| u.day == day);
                     let used = usage.and_then(|u| u.used);
                     WorkerAccountStatus {
@@ -153,6 +161,7 @@ impl WorkerAdmin {
                             account.label.clone()
                         },
                         primary: account.primary,
+                        enabled: account.enabled,
                         origin,
                         state,
                         checked_at,
@@ -176,7 +185,12 @@ impl WorkerAdmin {
     }
     fn rebuild_pool(&mut self) -> Result<()> {
         let mut origins = self.base_origins.clone();
-        origins.extend(self.accounts().iter().filter_map(|a| self.origin(a)));
+        origins.extend(
+            self.accounts()
+                .iter()
+                .filter(|a| a.enabled)
+                .filter_map(|a| self.origin(a)),
+        );
         self.pool.replace_origins(origins)?;
         self.policy
             .update_policy_endpoints(self.pool.available_origins())?;
@@ -271,6 +285,7 @@ impl WorkerAdmin {
         let mut next = self.config.clone();
         if primary {
             next.worker_bridge = true;
+            next.worker_enabled = existing.as_ref().is_none_or(|a| a.enabled);
             next.worker_label = label.into();
             next.worker_daily_limit = input.daily_limit;
             next.worker_api_token_file = Some(token);
@@ -278,6 +293,7 @@ impl WorkerAdmin {
         } else {
             next.worker_accounts.retain(|a| a.account_id != id);
             next.worker_accounts.push(WorkerAccount {
+                enabled: existing.as_ref().is_none_or(|a| a.enabled),
                 account_id: id.clone(),
                 api_token_file: token,
                 label: label.into(),
@@ -300,6 +316,28 @@ impl WorkerAdmin {
         self.retire(existing.as_ref());
         self.usage.remove(&id);
         Ok(())
+    }
+    fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
+        let existing = self
+            .accounts()
+            .into_iter()
+            .find(|a| a.id == id)
+            .context("Account not found.")?;
+        if existing.enabled == enabled {
+            return Ok(());
+        }
+        let mut next = self.config.clone();
+        if existing.primary {
+            next.worker_enabled = enabled;
+        } else {
+            next.worker_accounts
+                .iter_mut()
+                .find(|a| a.account_id == id)
+                .context("Account not found.")?
+                .enabled = enabled;
+        }
+        // Keep credentials, provider Workers, usage and live sessions intact.
+        self.commit(next)
     }
     fn remove(&mut self, id: &str) -> Result<()> {
         let existing = self
@@ -328,6 +366,7 @@ impl WorkerAdmin {
             WorkerAccountOperation::List => Ok(()),
             WorkerAccountOperation::Upsert(input) => self.upsert(&input).await,
             WorkerAccountOperation::Remove(id) => self.remove(&id),
+            WorkerAccountOperation::SetEnabled { id, enabled } => self.set_enabled(&id, enabled),
         };
         let reply = result
             .map(|_| self.status())
@@ -343,7 +382,7 @@ impl WorkerAdmin {
         let ts = now();
         let day = ts / 86400 * 86400;
         let mut checks = tokio::task::JoinSet::new();
-        for account in self.accounts() {
+        for account in self.accounts().into_iter().filter(|a| a.enabled) {
             if self.usage.get(&account.id).is_some_and(|u| {
                 u.day == day && u.updated.is_some_and(|at| ts.saturating_sub(at) < 120)
             }) {
@@ -575,6 +614,80 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn disabling_preserves_credentials_usage_and_survives_reload_and_edit() {
+        let (_temp, mut admin) = fixture();
+        let original_accounts = admin.accounts();
+        let credentials: Vec<_> = original_accounts
+            .iter()
+            .map(|a| (a.token.clone(), std::fs::read(&a.token).unwrap()))
+            .collect();
+        // Legacy configurations default to enabled, including the primary Worker.
+        assert!(admin.status().accounts.iter().all(|a| a.enabled));
+        for account in &original_accounts {
+            admin.usage.insert(
+                account.id.clone(),
+                Usage {
+                    day: now() / 86400 * 86400,
+                    used: Some(123),
+                    state: "ok".into(),
+                    updated: Some(now()),
+                },
+            );
+            admin.set_enabled(&account.id, false).unwrap();
+            admin.set_enabled(&account.id, false).unwrap();
+        }
+        assert_eq!(
+            admin.pool.available_origins(),
+            vec!["https://origin.example.com"]
+        );
+        assert!(admin.status().accounts.iter().all(|a| !a.enabled
+            && a.state == "disabled"
+            && a.used_today == Some(123)
+            && a.retry_at.is_none()));
+        admin.config =
+            Config::load(&admin.config_path, "127.0.0.1:18765".parse().unwrap(), None).unwrap();
+        admin.rebuild_pool().unwrap();
+        assert!(admin.config.worker_bridge); // Base tunnel and primary credentials remain linked.
+        assert!(!admin.config.worker_enabled);
+        assert!(admin.config.worker_accounts.iter().all(|a| !a.enabled));
+        assert_eq!(
+            admin.pool.available_origins(),
+            vec!["https://origin.example.com"]
+        );
+        for account in &original_accounts {
+            admin
+                .upsert(&WorkerAccountInput {
+                    account_id: account.id.clone(),
+                    label: "Edited while disabled".into(),
+                    api_token: String::new(),
+                    analytics_token: String::new(),
+                    daily_limit: Some(100000),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(admin.status().accounts.iter().all(|a| !a.enabled));
+        assert_eq!(
+            admin.pool.available_origins(),
+            vec!["https://origin.example.com"]
+        );
+        for (path, bytes) in credentials {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        assert!(admin.set_enabled(&"f".repeat(32), true).is_err());
+        for account in &original_accounts {
+            admin.set_enabled(&account.id, true).unwrap();
+            assert!(admin
+                .pool
+                .available_origins()
+                .iter()
+                .any(|u| u.ends_with(".workers.dev")));
+        }
+        let restored =
+            Config::load(&admin.config_path, "127.0.0.1:18765".parse().unwrap(), None).unwrap();
+        assert!(restored.worker_enabled && restored.worker_accounts.iter().all(|a| a.enabled));
+    }
+    #[tokio::test]
     async fn twenty_five_accounts_persist_with_a_bounded_signed_policy() {
         let (_temp, mut admin) = fixture();
         let token = admin.config.worker_accounts[0].api_token_file.clone();
@@ -592,6 +705,7 @@ mod tests {
             )
             .unwrap();
             admin.config.worker_accounts.push(WorkerAccount {
+                enabled: true,
                 account_id: id,
                 api_token_file: token.clone(),
                 label: format!("Reserve {index}"),

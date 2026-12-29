@@ -512,6 +512,32 @@ async fn main() -> Result<()> {
             };
             let cancel = handle.cancel.clone();
             eprintln!("Rays Connect SOCKS mode on {listen}");
+            if std::env::var_os("RAYS_TRANSPORT_DIAGNOSTICS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                let stopped = handle.cancel.clone();
+                tokio::spawn(async move {
+                    let mut previous = Vec::new();
+                    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
+                    loop {
+                        tokio::select! { _ = stopped.cancelled() => break, _ = ticks.tick() => {} }
+                        let events = rays_network::diagnostics::snapshot();
+                        let current: Vec<_> = events
+                            .iter()
+                            .map(|e| (e.elapsed_ms, e.carrier, e.kind))
+                            .collect();
+                        for event in &current {
+                            if !previous.contains(event) {
+                                eprintln!(
+                                    "transport elapsed_ms={} carrier={} event={}",
+                                    event.0, event.1, event.2
+                                );
+                            }
+                        }
+                        previous = current;
+                    }
+                });
+            }
             let wait = handle.wait();
             tokio::pin!(wait);
             tokio::select! {

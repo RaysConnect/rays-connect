@@ -16,6 +16,10 @@ use std::{
 use tokio::{net::TcpStream, time::timeout};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) async fn connect_selective(proxy: SocketAddr, target: SocketAddr) -> Result<TcpStream> {
+    timeout(Duration::from_secs(10), socks::connect(proxy, target, None)).await?
+}
+
 const CHECK_BUDGET: Duration = Duration::from_secs(6);
 const CHECK_INTERVAL: Duration = Duration::from_secs(20);
 const MAX_AGE: Duration = Duration::from_secs(45);

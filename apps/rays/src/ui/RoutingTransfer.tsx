@@ -1,3 +1,4 @@
+import DialogFocus from './DialogFocus';
 import { useEffect, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { cancel as cancelScan, checkPermissions, Format, requestPermissions, scan } from '@tauri-apps/plugin-barcode-scanner';
@@ -150,16 +151,18 @@ export default function RoutingTransfer({ currentRoutingRules, onImport, disable
         </div>
         {error && !importOpen && !shareOpen && !cameraOpen && !nativeScanOpen && <p className="transfer-error" role="alert">{error}</p>}
         {shareOpen && <div className="modal-backdrop" onClick={() => setShareOpen(false)}><div className="modal config-share-modal" role="dialog" aria-modal="true" aria-label={t('shareRouting')} onClick={event => event.stopPropagation()}>
+            <DialogFocus onDismiss={() => setShareOpen(false)}/>
             <div className="modal-head"><h2>{t('shareRouting')}</h2><button type="button" className="icon-button" aria-label={t('cancel')} onClick={() => setShareOpen(false)}><X size={18}/></button></div>
             <p>{t('routingShareHint')}</p>
             {qr ? <img className="config-qr" src={qr} alt={t('shareRouting')}/> : <p role="status">{error || t('routingQrTooLarge')}</p>}
             <p className="modal-note">{t('routingSharePrivacy')}</p>
         </div></div>}
         {importOpen && <div className="modal-backdrop" onClick={() => !busy && setImportOpen(false)}><div className="modal routing-transfer-modal" role="dialog" aria-modal="true" aria-label={t('importRouting')} onClick={event => event.stopPropagation()}>
+            <DialogFocus onDismiss={() => !busy && setImportOpen(false)}/>
             <div className="modal-head"><h2>{t('importRouting')}</h2><button type="button" className="icon-button" aria-label={t('cancel')} disabled={busy} onClick={() => setImportOpen(false)}><X size={18}/></button></div>
             <p className="modal-copy">{t('routingImportHint')}</p>
             <div className="config-import-actions"><button type="button" className="soft-button" disabled={busy} onClick={() => void chooseFile()}><ArrowDownToLine size={15}/>{t('chooseRoutingFile')}</button><button type="button" className="soft-button" disabled={busy} onClick={() => void scanQr()}><Camera size={15}/>{t('scanRoutingQr')}</button></div>
-            <input id="routing-transfer-file" className="routing-transfer-file-input" type="file" accept=".json,application/json,text/plain" disabled={busy} onChange={event => { void importFile(event.target.files?.[0]); event.currentTarget.value = ''; }}/>
+            <input id="routing-transfer-file" tabIndex={-1} className="routing-transfer-file-input" type="file" accept=".json,application/json,text/plain" disabled={busy} onChange={event => { void importFile(event.target.files?.[0]); event.currentTarget.value = ''; }}/>
             {error && <p className="transfer-error" role="alert">{error}</p>}
         </div></div>}
         {cameraOpen && <CameraImport title={t('scanRoutingQr')} hint={t('routingCameraHint')} failure={t('cameraFailed')} closeLabel={t('cancel')} onRead={text => void importText(text)} onClose={() => setCameraOpen(false)}/>}

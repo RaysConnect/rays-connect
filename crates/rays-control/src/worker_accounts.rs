@@ -20,11 +20,17 @@ impl Drop for WorkerAccountInput {
         self.analytics_token.zeroize();
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAccountEnabledInput {
+    pub enabled: bool,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WorkerAccountStatus {
     pub account_id: String,
     pub label: String,
     pub primary: bool,
+    pub enabled: bool,
     pub origin: Option<String>,
     pub state: String,
     pub checked_at: Option<u64>,
@@ -47,6 +53,7 @@ pub enum WorkerAccountOperation {
     List,
     Upsert(WorkerAccountInput),
     Remove(String),
+    SetEnabled { id: String, enabled: bool },
 }
 pub struct WorkerAccountCommand {
     pub operation: WorkerAccountOperation,

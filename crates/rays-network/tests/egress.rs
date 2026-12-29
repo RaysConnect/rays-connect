@@ -20,9 +20,11 @@ use tokio::{
 };
 
 const TOKEN: &str = "egress-device-token-integration-0123456789";
+type SelectiveRoute = Arc<Mutex<Option<(u16, SocketAddr)>>>;
 
 struct TestAccess {
     device_public_key: String,
+    route: Option<SelectiveRoute>,
 }
 #[async_trait]
 impl AccessControl for TestAccess {
@@ -40,6 +42,20 @@ impl AccessControl for TestAccess {
         Ok(())
     }
     async fn release(&self, _: &str) {}
+    async fn tcp_egress(&self, _: &str, addresses: &[SocketAddr]) -> Result<Option<SocketAddr>> {
+        Ok(self
+            .route
+            .as_ref()
+            .and_then(|r| *r.lock().unwrap())
+            .filter(|(port, _)| addresses.iter().any(|a| a.port() == *port))
+            .map(|(_, proxy)| proxy))
+    }
+    async fn datagrams_allowed(&self) -> Result<bool> {
+        Ok(!self
+            .route
+            .as_ref()
+            .is_some_and(|r| r.lock().unwrap().is_some()))
+    }
 }
 
 struct Echo {
@@ -161,8 +177,19 @@ struct TestServer {
 async fn start_server(egress: Option<SocketAddr>) -> Result<TestServer> {
     start_with_gateways(egress.map(GatewayConfig::single)).await
 }
-
 async fn start_with_gateways(egress: Option<GatewayConfig>) -> Result<TestServer> {
+    start_with_policy(egress, None).await
+}
+async fn start_selective_server(
+    egress: Option<SocketAddr>,
+    route: Option<SelectiveRoute>,
+) -> Result<TestServer> {
+    start_with_policy(egress.map(GatewayConfig::single), route).await
+}
+async fn start_with_policy(
+    egress: Option<GatewayConfig>,
+    route: Option<SelectiveRoute>,
+) -> Result<TestServer> {
     let (server_private, server_public) = crypto::keypair()?;
     let (device_private, device_public) = crypto::keypair()?;
     let server = Server::new_with_gateways(
@@ -174,6 +201,7 @@ async fn start_with_gateways(egress: Option<GatewayConfig>) -> Result<TestServer
         },
         Arc::new(TestAccess {
             device_public_key: device_public,
+            route,
         }),
         egress,
     )?;
@@ -464,6 +492,7 @@ fn egress_gateway_must_be_loopback() -> Result<()> {
     };
     let access = Arc::new(TestAccess {
         device_public_key: "11".repeat(32),
+        route: None,
     });
     assert!(Server::new_with_egress(config, access, Some("8.8.8.8:1080".parse()?)).is_err());
     Ok(())
@@ -622,5 +651,72 @@ async fn authenticated_probe_cannot_count_failed_target_as_working_exit() -> Res
     server.server.shutdown();
     server.task.abort();
     gateway.task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selective_egress_updates_new_flows_and_never_falls_back() -> Result<()> {
+    let routed = start_echo().await?;
+    let direct = start_echo().await?;
+    let gateway = start_gateway(GatewayMode::Forward).await?;
+    let policy = Arc::new(Mutex::new(Some((routed.address.port(), gateway.address))));
+    let server = start_selective_server(None, Some(policy.clone())).await?;
+    let handle = start_client(&server).await?;
+    let socks: SocketAddr = handle
+        .status
+        .borrow()
+        .socks_address
+        .as_deref()
+        .unwrap()
+        .parse()?;
+    for target in [routed.address, direct.address] {
+        let (mut stream, status) = socks_connect(socks, target).await?;
+        assert_eq!(status, 0);
+        stream.write_all(b"selective").await?;
+        let mut echoed = [0; 9];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut echoed)).await??;
+        assert_eq!(&echoed, b"selective");
+    }
+    assert_eq!(gateway.requests.load(Ordering::Relaxed), 1);
+    *policy.lock().unwrap() = None;
+    let (stream, status) = socks_connect(socks, routed.address).await?;
+    assert_eq!(status, 0);
+    drop(stream);
+    assert_eq!(
+        gateway.requests.load(Ordering::Relaxed),
+        1,
+        "disabled rule must use direct egress"
+    );
+    assert_eq!(routed.accepted.load(Ordering::Relaxed), 2);
+
+    let rejecting = start_gateway(GatewayMode::Reject).await?;
+    *policy.lock().unwrap() = Some((routed.address.port(), rejecting.address));
+    let (_, status) = socks_connect(socks, routed.address).await?;
+    assert_ne!(status, 0);
+    assert_eq!(
+        routed.accepted.load(Ordering::Relaxed),
+        2,
+        "failed gateway must not dial directly"
+    );
+    let (_, status) = socks_connect(socks, direct.address).await?;
+    assert_eq!(status, 0, "unmatched target remains directly reachable");
+    let mut control = TcpStream::connect(socks).await?;
+    control.write_all(&[5, 1, 0]).await?;
+    let mut reply = [0; 2];
+    control.read_exact(&mut reply).await?;
+    control.write_all(&[5, 3, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+    let mut response = [0; 10];
+    timeout(Duration::from_secs(5), control.read_exact(&mut response)).await??;
+    assert_ne!(
+        response[1], 0,
+        "selective policy must prevent UDP from bypassing domain routes"
+    );
+    handle.stop().await?;
+    server.server.shutdown();
+    server.task.abort();
+    gateway.task.abort();
+    rejecting.task.abort();
+    routed.task.abort();
+    direct.task.abort();
     Ok(())
 }

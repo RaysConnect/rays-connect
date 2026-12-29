@@ -36,6 +36,8 @@ pub(crate) struct Client {
     sender: Arc<Mutex<h2::client::SendRequest<Bytes>>>,
     cancel: CancellationToken,
     draining: Arc<std::sync::atomic::AtomicBool>,
+    streams: Arc<std::sync::atomic::AtomicUsize>,
+    received: Arc<std::sync::atomic::AtomicU64>,
 }
 impl Client {
     pub(crate) async fn start(
@@ -46,8 +48,9 @@ impl Client {
         let cancel = parent.child_token();
         let diagnostic_id = link.diagnostic_id;
         crate::diagnostics::record(diagnostic_id, "multiplex_started");
-        let io = encrypted_io(link, cipher, cancel.clone());
-        let (sender, mut connection) = h2::client::Builder::new()
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let io = encrypted_io(link, cipher, cancel.clone(), Some(received.clone()));
+        let (sender, connection) = h2::client::Builder::new()
             .initial_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONNECTION_WINDOW)
             .max_concurrent_streams(STREAM_LIMIT)
@@ -55,32 +58,24 @@ impl Client {
             .max_header_list_size(1024)
             .handshake(io)
             .await?;
-        let mut ping = connection
-            .ping_pong()
-            .ok_or_else(|| anyhow!("missing keepalive"))?;
-        let stop = cancel.clone();
-        tokio::spawn(async move {
-            let heartbeat = async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    tokio::time::timeout(Duration::from_secs(20), ping.ping(h2::Ping::opaque()))
-                        .await??;
-                }
-                #[allow(unreachable_code)]
-                Ok::<(), anyhow::Error>(())
-            };
-            tokio::select! {
-                _=stop.cancelled()=>{},
-                result=&mut connection=>{crate::diagnostics::record(diagnostic_id, if result.is_ok() {"h2_peer_closed"} else {"h2_driver_failed"});},
-                _=heartbeat=>{crate::diagnostics::record(diagnostic_id, "h2_heartbeat_failed");}
-            }
-            stop.cancel();
-        });
+        let sender = Arc::new(Mutex::new(sender));
+        let streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(drive_client(
+            connection,
+            streams.clone(),
+            cancel.clone(),
+            diagnostic_id,
+        ));
         Ok(Self {
-            sender: Arc::new(Mutex::new(sender)),
+            sender,
             cancel,
+            streams,
+            received,
             draining: Arc::default(),
         })
+    }
+    pub(crate) fn received_bytes(&self) -> u64 {
+        self.received.load(std::sync::atomic::Ordering::Relaxed)
     }
     // Stop opening streams on this generation only. Existing streams keep
     // their handles until they finish or the connection heartbeat expires.
@@ -117,8 +112,79 @@ impl Client {
             },
             output,
             &self.cancel,
+            Some(StreamCount::new(self.streams.clone())),
         ))
     }
+}
+
+// Reserve room for fresh interactive DATA even when many app consumers pause.
+// The advertised credit grows on demand, not by preallocating buffers. Cap it
+// independently of the peer's stream limit so a large idle set stays bounded.
+const MAX_CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
+fn receive_window(streams: usize) -> u32 {
+    CONNECTION_WINDOW
+        .saturating_add(
+            u32::try_from(streams)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(STREAM_WINDOW),
+        )
+        .min(MAX_CONNECTION_WINDOW)
+}
+
+struct StreamCount(Arc<std::sync::atomic::AtomicUsize>);
+impl StreamCount {
+    fn new(streams: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        streams.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(streams)
+    }
+}
+impl Drop for StreamCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn drive_client(
+    mut connection: h2::client::Connection<DuplexStream, Bytes>,
+    streams: Arc<std::sync::atomic::AtomicUsize>,
+    stop: CancellationToken,
+    diagnostic_id: u64,
+) -> Result<()> {
+    let mut ping = connection
+        .ping_pong()
+        .ok_or_else(|| anyhow!("missing keepalive"))?;
+    let heartbeat = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Progressing DATA may delay PONG; encrypted_io independently bounds silence.
+            ping.ping(h2::Ping::opaque()).await?;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::pin!(heartbeat);
+    let mut target = CONNECTION_WINDOW;
+    let driver = poll_fn(|cx| {
+        let next = receive_window(streams.load(std::sync::atomic::Ordering::Relaxed));
+        if next != target {
+            connection.set_target_window_size(next);
+            target = next;
+        }
+        std::future::Future::poll(std::pin::Pin::new(&mut connection), cx)
+    });
+    let result = tokio::select! {
+        _ = stop.cancelled() => Ok(()),
+        result = driver => {
+            crate::diagnostics::record(diagnostic_id, if result.is_ok() {"h2_peer_closed"} else {"h2_driver_failed"});
+            result.map_err(anyhow::Error::from)
+        },
+        result = &mut heartbeat => {
+            crate::diagnostics::record(diagnostic_id, "h2_heartbeat_failed");
+            result
+        },
+    };
+    stop.cancel();
+    result
 }
 
 pub(crate) async fn server(
@@ -132,7 +198,7 @@ pub(crate) async fn server(
         .max_concurrent_streams(STREAM_LIMIT)
         .max_send_buffer_size(CHUNK * 2)
         .max_header_list_size(1024)
-        .handshake(encrypted_io(link, cipher, cancel))
+        .handshake(encrypted_io(link, cipher, cancel, None))
         .await?)
 }
 pub(crate) fn accept(
@@ -150,16 +216,23 @@ pub(crate) fn accept(
         async move { Ok(request.into_body()) },
         output,
         cancel,
+        None,
     ))
 }
 
-fn stream_link<F>(input: F, mut output: h2::SendStream<Bytes>, parent: &CancellationToken) -> Link
+fn stream_link<F>(
+    input: F,
+    mut output: h2::SendStream<Bytes>,
+    parent: &CancellationToken,
+    stream_count: Option<StreamCount>,
+) -> Link
 where
     F: std::future::Future<Output = Result<h2::RecvStream>> + Send + 'static,
 {
     let (link, mut send, receive, cancel) = Link::channels();
     let parent = parent.clone();
     tokio::spawn(async move {
+        let _stream_count = stream_count;
         let read = async {
             let mut input = input.await?;
             let mut pending = Bytes::new();
@@ -239,7 +312,12 @@ async fn read_exact(
     Ok(())
 }
 
-fn encrypted_io(mut link: Link, mut cipher: Cipher, cancel: CancellationToken) -> DuplexStream {
+fn encrypted_io(
+    mut link: Link,
+    mut cipher: Cipher,
+    cancel: CancellationToken,
+    received: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> DuplexStream {
     let diagnostic_id = link.diagnostic_id;
     let (io, socket) = tokio::io::duplex(CHUNK * 2);
     tokio::spawn(async move {
@@ -268,6 +346,9 @@ fn encrypted_io(mut link: Link, mut cipher: Cipher, cancel: CancellationToken) -
                     },
                     record=link.recv(), if incoming.is_empty()=>{
                         incoming=cipher.decrypt(&record?)?;
+                        if let Some(received) = &received {
+                            received.fetch_add(incoming.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         ensure!(!incoming.is_empty() && incoming.len()<=CHUNK,"invalid multiplex payload");
                         written=0;
                         deadline=tokio::time::Instant::now()+Duration::from_secs(40);
@@ -301,6 +382,94 @@ fn encrypted_io(mut link: Link, mut cipher: Cipher, cancel: CancellationToken) -
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_heartbeat_reply_does_not_close_a_progressing_carrier() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let parent = CancellationToken::new();
+        let (link, mut outgoing, incoming, _) = Link::channels();
+        let (relay, server_io) = tokio::io::duplex(CHUNK * 8);
+        let (mut read, mut write) = tokio::io::split(relay);
+        let upload = tokio::spawn(async move {
+            while let Some(bytes) = outgoing.recv().await {
+                write.write_all(&bytes).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let count = dropped.clone();
+        let download = tokio::spawn(async move {
+            loop {
+                let mut header = [0u8; 9];
+                read.read_exact(&mut header).await?;
+                let n = (usize::from(header[0]) << 16)
+                    | (usize::from(header[1]) << 8)
+                    | usize::from(header[2]);
+                ensure!(n <= CHUNK, "unexpected test HTTP/2 frame size");
+                let mut body = vec![0; n];
+                read.read_exact(&mut body).await?;
+                // Model a delayed peer PONG while stream DATA keeps arriving.
+                if header[3] == 6 && header[4] & 1 != 0 {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                let mut frame = header.to_vec();
+                frame.extend(body);
+                incoming
+                    .send(Ok(frame))
+                    .await
+                    .map_err(|_| anyhow!("test client closed"))?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        });
+        let stopped = parent.clone();
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await?;
+            while let Some(request) = connection.accept().await {
+                let (request, response) = request?;
+                let mut stream = accept(request, response, &stopped)?;
+                tokio::spawn(async move {
+                    while let Ok(bytes) = stream.recv().await {
+                        if stream.send(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let peer = Client::start(link, Cipher::multiplexed(), &parent).await?;
+        let mut stream = peer.open().await?;
+        for i in 0u8..34 {
+            stream.send(vec![i; 32]).await?;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), stream.recv()).await??,
+                vec![i; 32]
+            );
+            assert!(
+                !peer.is_closed(),
+                "late PONG closed a carrier carrying healthy DATA"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "keep at most one ping outstanding"
+        );
+        // The same missing PONG must not preserve an actually silent peer.
+        tokio::time::sleep(Duration::from_secs(41)).await;
+        assert!(
+            peer.is_closed(),
+            "silent carriers still need the independent inactivity bound"
+        );
+        parent.cancel();
+        upload.abort();
+        download.abort();
+        server.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn first_record_is_sent_before_waiting_for_stream_response() -> Result<()> {
@@ -338,6 +507,8 @@ mod tests {
         let peer = Client {
             sender: Arc::new(Mutex::new(sender)),
             cancel: cancel.clone(),
+            streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            received: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             draining: Arc::default(),
         };
         let mut link = tokio::time::timeout(Duration::from_secs(1), peer.open()).await??;
@@ -353,6 +524,7 @@ mod tests {
     }
 
     struct Peer {
+        streams: Arc<std::sync::atomic::AtomicUsize>,
         sender: Arc<Mutex<h2::client::SendRequest<Bytes>>>,
         _connection: tokio::task::JoinHandle<Result<()>>,
     }
@@ -394,13 +566,13 @@ mod tests {
             .max_header_list_size(1024)
             .handshake(client_io)
             .await?;
-        let connection_task = tokio::spawn(async move {
-            connection.await?;
-            Ok::<(), anyhow::Error>(())
-        });
+        let sender = Arc::new(Mutex::new(sender));
+        let streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connection_task = tokio::spawn(drive_client(connection, streams.clone(), cancel, 0));
         Ok((
             Peer {
-                sender: Arc::new(Mutex::new(sender)),
+                streams,
+                sender,
                 _connection: connection_task,
             },
             server_task,
@@ -423,6 +595,8 @@ mod tests {
                 false,
             )?
         };
+        peer.streams
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let response = response.await?;
         ensure!(
             response.status() == StatusCode::OK,
@@ -464,6 +638,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn receive_credit_is_bounded_and_released_streams_are_not_counted() {
+        assert_eq!(receive_window(0), CONNECTION_WINDOW);
+        assert_eq!(receive_window(48), 20 * 1024 * 1024);
+        assert_eq!(receive_window(usize::MAX), MAX_CONNECTION_WINDOW);
+        let streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = StreamCount::new(streams.clone());
+        let second = StreamCount::new(streams.clone());
+        assert_eq!(streams.load(std::sync::atomic::Ordering::Relaxed), 2);
+        drop(first);
+        assert_eq!(streams.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(second);
+        assert_eq!(streams.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn many_paused_downloads_leave_room_for_interactive_data() -> Result<()> {
+        let (peer, server_task) = pair(|mut link, index| {
+            tokio::spawn(async move {
+                if index <= 48 {
+                    for _ in 0..64 {
+                        if link.send(vec![0x5a; CHUNK]).await.is_err() {
+                            break;
+                        }
+                    }
+                } else {
+                    let _ = link.send(b"interactive".to_vec()).await;
+                }
+                let _ = link.recv().await;
+            });
+        })
+        .await?;
+        let mut held = Vec::new();
+        for _ in 0..48 {
+            let (body, output) = open(&peer, "POST", "/stream").await?;
+            held.push((body, output));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut body, _output) = open(&peer, "POST", "/stream").await?;
+            assert_eq!(receive_record(&mut body).await?, b"interactive");
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+        drop(held);
+        server_task.abort();
+        peer._connection.abort();
+        result??;
+        Ok(())
     }
 
     #[tokio::test]

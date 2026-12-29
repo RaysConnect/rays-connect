@@ -108,13 +108,14 @@ export class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly code = '') { super(message); this.name = 'ApiError'; }
 }
 
-export async function apiRequest<T>(base: string, path: string, init: RequestInit = {}, token: string | null = null, fetcher: typeof fetch = fetch): Promise<T> {
+export async function apiRequest<T>(base: string, path: string, init: RequestInit = {}, token: string | null = null, fetcher: typeof fetch = fetch, onSessionExpired?: (token: string) => void): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set('Accept', 'application/json');
   if (init.body) headers.set('Content-Type', 'application/json');
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const response = await fetcher(`${base}/api/v1${path}`, { ...init, headers });
   if (!response.ok) {
+    if (response.status === 401 && token) onSessionExpired?.(token);
     const detail = (await response.text()).slice(0, 4096);
     let code = '';
     if (response.status === 429 && /error code:\s*1027\b/i.test(detail)) code = 'cloudflare_daily_limit';

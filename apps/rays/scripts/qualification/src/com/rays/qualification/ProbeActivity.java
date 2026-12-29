@@ -13,6 +13,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -43,6 +44,7 @@ public final class ProbeActivity extends Activity {
         if (!dnsHost.isEmpty()) runDns(dnsHost);
         String httpsUrl = args.getString("https_url", "");
         if (!httpsUrl.isEmpty()) runHttps(httpsUrl, args.getString("https_expected", ""));
+        runThroughput(args);
         Log.i(TAG, "probe suite complete");
         runOnUiThread(this::finish);
     }
@@ -126,6 +128,98 @@ public final class ProbeActivity extends Activity {
             Log.i(TAG, "https " + (code == 200 && text.contains(expected) ? "PASS" : "FAIL") + " status=" + code + " expected_body=" + text.contains(expected));
         } catch (Exception e) { Log.i(TAG, "https FAIL error=" + e.getClass().getSimpleName()); }
         finally { if (connection != null) connection.disconnect(); }
+    }
+
+    private void runThroughput(Bundle args) {
+        int rounds = args.getInt("throughput_rounds", 1);
+        if (rounds < 1 || rounds > 12) {
+            Log.i(TAG, "throughput FAIL invalid_rounds");
+            return;
+        }
+        String downloadUrl = args.getString("download_url", "");
+        String uploadUrl = args.getString("upload_url", "");
+        int downloadBytes = args.getInt("download_bytes", 0);
+        int uploadBytes = args.getInt("upload_bytes", 0);
+        if (args.getBoolean("duplex") && !downloadUrl.isEmpty() && !uploadUrl.isEmpty()) {
+            ExecutorService downloader = Executors.newSingleThreadExecutor();
+            try {
+                for (int round = 1; round <= rounds; round++) {
+                    int currentRound = round;
+                    java.util.concurrent.Future<?> download = downloader.submit(
+                        () -> transfer(downloadUrl, downloadBytes, currentRound, false)
+                    );
+                    transfer(uploadUrl, uploadBytes, round, true);
+                    download.get();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (java.util.concurrent.ExecutionException e) {
+                Log.i(TAG, "throughput FAIL download_worker");
+            } finally {
+                downloader.shutdownNow();
+            }
+        } else {
+            for (int round = 1; round <= rounds && !Thread.currentThread().isInterrupted(); round++) {
+                if (!downloadUrl.isEmpty()) transfer(downloadUrl, downloadBytes, round, false);
+                if (!uploadUrl.isEmpty()) transfer(uploadUrl, uploadBytes, round, true);
+            }
+        }
+    }
+
+    private void transfer(String url, int expected, int round, boolean upload) {
+        String direction = upload ? "upload" : "download";
+        if (expected <= 0 || expected > 16 * 1024 * 1024) {
+            Log.i(TAG, direction + " FAIL invalid_size");
+            return;
+        }
+        javax.net.ssl.HttpsURLConnection connection = null;
+        int moved = 0;
+        long started = System.nanoTime();
+        try {
+            connection = (javax.net.ssl.HttpsURLConnection) new java.net.URL(url).openConnection();
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(60000);
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            byte[] buffer = new byte[32 * 1024];
+            if (upload) {
+                connection.setRequestMethod("POST");
+                connection.setDoOutput(true);
+                connection.setFixedLengthStreamingMode(expected);
+                connection.setRequestProperty("Content-Type", "application/octet-stream");
+                new Random(round).nextBytes(buffer);
+                try (OutputStream out = connection.getOutputStream()) {
+                    while (moved < expected) {
+                        int count = Math.min(expected - moved, buffer.length);
+                        out.write(buffer, 0, count);
+                        moved += count;
+                    }
+                }
+            }
+            int code = connection.getResponseCode();
+            long headers = System.nanoTime();
+            try (InputStream in = connection.getInputStream()) {
+                if (!upload) {
+                    while (moved < expected) {
+                        int count = in.read(buffer, 0, Math.min(expected - moved, buffer.length));
+                        if (count < 0) break;
+                        moved += count;
+                    }
+                }
+            }
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            long headersMs = TimeUnit.NANOSECONDS.toMillis(headers - started);
+            boolean passed = code >= 200 && code < 300 && moved == expected;
+            Log.i(TAG, direction + " " + (passed ? "PASS" : "FAIL") + " round=" + round
+                    + " status=" + code + " bytes=" + moved + " elapsed_ms=" + elapsed
+                    + " headers_ms=" + headersMs);
+        } catch (Exception e) {
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            Log.i(TAG, direction + " FAIL round=" + round + " bytes=" + moved + " elapsed_ms=" + elapsed
+                    + " error=" + e.getClass().getSimpleName());
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     @Override protected void onDestroy() {

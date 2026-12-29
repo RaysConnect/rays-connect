@@ -378,64 +378,7 @@ pub async fn connect(endpoint: &Endpoint) -> Result<Link> {
             )
             .await??;
             let socket = connect_websocket_addresses(request, config, addresses).await?;
-            let (mut write, mut read) = socket.split();
-            let (link, mut out, incoming, cancel) = Link::channels();
-            let diagnostic_id = link.diagnostic_id;
-            crate::diagnostics::record(diagnostic_id, "websocket_opened");
-            let (pongs, mut pong_rx) = mpsc::channel(4);
-            // A full inbound queue must not stop the writer: its peer may be
-            // waiting for our queued data/ACKs before it can consume more input.
-            spawn_cancellable(cancel.clone(), async move {
-                loop {
-                    let message = tokio::select! {
-                        data = out.recv() => match data {
-                            Some(data) => tokio_tungstenite::tungstenite::Message::Binary(data.into()),
-                            None => break,
-                        },
-                        pong = pong_rx.recv() => match pong {
-                            Some(pong) => tokio_tungstenite::tungstenite::Message::Pong(pong),
-                            None => break,
-                        },
-                    };
-                    if write.send(message).await.is_err() {
-                        crate::diagnostics::record(diagnostic_id, "websocket_write_failed");
-                        break;
-                    }
-                }
-            });
-            spawn_cancellable(cancel, async move {
-                loop {
-                    match read.next().await {
-                        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))
-                            if b.len() <= MAX_RECORD =>
-                        {
-                            if incoming.send(Ok(b.to_vec())).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(b))) => {
-                            if pongs.send(b).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {}
-                        Some(Err(tokio_tungstenite::tungstenite::Error::Io(_))) => {
-                            crate::diagnostics::record(diagnostic_id, "websocket_io_failed");
-                            break;
-                        }
-                        Some(Err(_)) => {
-                            crate::diagnostics::record(diagnostic_id, "websocket_protocol_failed");
-                            break;
-                        }
-                        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
-                            crate::diagnostics::record(diagnostic_id, "websocket_peer_closed");
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-            });
-            Ok(link)
+            Ok(from_tungstenite(socket))
         }
         Transport::HttpsPolling | Transport::Http | Transport::Http2 => {
             let mut base = endpoint.url.trim_end_matches('/').to_owned();
@@ -567,6 +510,71 @@ pub async fn connect(endpoint: &Endpoint) -> Result<Link> {
         }
     }
 }
+pub(crate) fn from_tungstenite(
+    socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Link {
+    let (mut write, mut read) = socket.split();
+    let (link, mut out, incoming, cancel) = Link::channels();
+    let diagnostic_id = link.diagnostic_id;
+    crate::diagnostics::record(diagnostic_id, "websocket_opened");
+    let (pongs, mut pong_rx) = mpsc::channel(4);
+    // A full inbound queue must not stop the writer: its peer may be
+    // waiting for our queued data/ACKs before it can consume more input.
+    spawn_cancellable(cancel.clone(), async move {
+        loop {
+            let message = tokio::select! {
+                data = out.recv() => match data {
+                    Some(data) => tokio_tungstenite::tungstenite::Message::Binary(data.into()),
+                    None => break,
+                },
+                pong = pong_rx.recv() => match pong {
+                    Some(pong) => tokio_tungstenite::tungstenite::Message::Pong(pong),
+                    None => break,
+                },
+            };
+            if write.send(message).await.is_err() {
+                crate::diagnostics::record(diagnostic_id, "websocket_write_failed");
+                break;
+            }
+        }
+    });
+    spawn_cancellable(cancel, async move {
+        loop {
+            match read.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b)))
+                    if b.len() <= MAX_RECORD =>
+                {
+                    if incoming.send(Ok(b.to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(b))) => {
+                    if pongs.send(b).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {}
+                Some(Err(tokio_tungstenite::tungstenite::Error::Io(_))) => {
+                    crate::diagnostics::record(diagnostic_id, "websocket_io_failed");
+                    break;
+                }
+                Some(Err(_)) => {
+                    crate::diagnostics::record(diagnostic_id, "websocket_protocol_failed");
+                    break;
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                    crate::diagnostics::record(diagnostic_id, "websocket_peer_closed");
+                    break;
+                }
+                _ => break,
+            }
+        }
+    });
+    link
+}
+
 pub(crate) fn from_websocket(socket: WebSocket) -> Link {
     let (mut write, mut read) = socket.split();
     let (link, mut out, incoming, cancel) = Link::channels();

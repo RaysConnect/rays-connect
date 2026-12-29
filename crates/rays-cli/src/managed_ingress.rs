@@ -33,6 +33,8 @@ pub struct Config {
     protocol: String,
     #[serde(default)]
     worker_bridge: bool,
+    #[serde(default = "default_enabled")]
+    worker_enabled: bool,
     #[serde(default)]
     worker_accounts: Vec<WorkerAccount>,
     #[serde(default)]
@@ -49,6 +51,8 @@ pub struct Config {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WorkerAccount {
+    #[serde(default = "default_enabled")]
+    enabled: bool,
     account_id: String,
     api_token_file: PathBuf,
     #[serde(default)]
@@ -58,6 +62,10 @@ struct WorkerAccount {
     #[serde(default)]
     analytics_token_file: Option<PathBuf>,
 }
+fn default_enabled() -> bool {
+    true
+}
+
 fn default_daily_limit() -> Option<u64> {
     Some(100_000)
 }
@@ -259,7 +267,7 @@ impl Config {
             .tunnel_id()
             .context("missing provisioned tunnel identity")?;
         let mut accounts = Vec::new();
-        if self.worker_bridge {
+        if self.worker_bridge && self.worker_enabled {
             accounts.push((
                 self.account_id.clone(),
                 self.worker_api_token_file
@@ -268,7 +276,7 @@ impl Config {
                 directory.join("worker-origin.json"),
             ));
         }
-        for account in &self.worker_accounts {
+        for account in self.worker_accounts.iter().filter(|a| a.enabled) {
             accounts.push((
                 account.account_id.clone(),
                 account.api_token_file.clone(),

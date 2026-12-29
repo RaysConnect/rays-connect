@@ -1166,7 +1166,7 @@ async fn activate_packaged_vpn(
             .collect()
     };
     let egress_context =
-        macos_vpn_setup::activate(app, urls, read_client_preferences(app)?.routing_rules).await?;
+        macos_vpn_setup::activate(state, app, urls, read_client_preferences(app)?.routing_rules).await?;
     // The installer started launchd; retain SOCKS until root-authenticated status settles.
     let mut preferences = read_client_preferences(app)?;
     preferences.macos_vpn_cleanup_pending = true;

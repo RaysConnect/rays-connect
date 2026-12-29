@@ -11,16 +11,19 @@ use axum::{
     routing::get,
     Router,
 };
-use futures_util::{SinkExt, StreamExt};
 use std::{net::IpAddr, sync::Arc, time::Duration};
-use tokio::{sync::Semaphore, time::timeout};
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use tokio::{
+    sync::Semaphore,
+    time::{sleep_until, timeout, Instant},
+};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
 const HOP_HEADER: &str = "x-rays-hop-count";
 const MAX_HOPS: u8 = 8;
 const MAX_CONNECTIONS: usize = 64;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Clone)]
 pub struct Config {
@@ -248,7 +251,7 @@ async fn serve(relay: Relay, downstream_ws: axum::extract::ws::WebSocket, hops: 
         result = timeout(Duration::from_secs(10), down.recv()) => result??,
     };
 
-    let mut up = tokio::select! {
+    let up = tokio::select! {
         _ = relay.inner.shutdown.cancelled() => anyhow::bail!("relay shutdown"),
         result = timeout(Duration::from_secs(10), connect_upstream(&relay.inner, hops)) => result??,
     };
@@ -256,35 +259,54 @@ async fn serve(relay: Relay, downstream_ws: axum::extract::ws::WebSocket, hops: 
         _ = relay.inner.shutdown.cancelled() => anyhow::bail!("relay shutdown"),
         result = timeout(Duration::from_secs(10), up.send(first)) => result??,
     }
-    let idle = tokio::time::sleep(Duration::from_secs(45));
-    tokio::pin!(idle);
+    forward_records(down, up, &relay.inner.shutdown).await
+}
+
+async fn forward_records(mut down: Link, mut up: Link, shutdown: &CancellationToken) -> Result<()> {
+    let down_tx = down.tx.clone();
+    let up_tx = up.tx.clone();
+    let mut to_up: Option<(Vec<u8>, Instant)> = None;
+    let mut to_down: Option<(Vec<u8>, Instant)> = None;
+    let mut idle_deadline = Instant::now() + IDLE_TIMEOUT;
+
+    // Keep at most one pending record in each direction. Capacity in one
+    // direction must not prevent the peer's data or acknowledgments from
+    // draining in the other direction.
     loop {
+        let deadline = idle_deadline
+            .min(
+                to_up
+                    .as_ref()
+                    .map_or(idle_deadline, |(_, deadline)| *deadline),
+            )
+            .min(
+                to_down
+                    .as_ref()
+                    .map_or(idle_deadline, |(_, deadline)| *deadline),
+            );
         tokio::select! {
-            _ = relay.inner.shutdown.cancelled() => break,
-            _ = &mut idle => break,
-            record = down.recv() => match record {
-                Ok(b) => {
-                    tokio::select! {
-                        _ = relay.inner.shutdown.cancelled() => break,
-                        result = timeout(Duration::from_secs(45), up.send(b)) => result??,
-                    }
-                    idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(45));
-                },
-                Err(_) => break,
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = sleep_until(deadline) => return Ok(()),
+            record = down.recv(), if to_up.is_none() => match record {
+                Ok(record) => to_up = Some((record, Instant::now() + IDLE_TIMEOUT)),
+                Err(_) => return Ok(()),
             },
-            record = up.recv() => match record {
-                Ok(b) => {
-                    tokio::select! {
-                        _ = relay.inner.shutdown.cancelled() => break,
-                        result = timeout(Duration::from_secs(45), down.send(b)) => result??,
-                    }
-                    idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(45));
-                },
-                Err(_) => break,
+            record = up.recv(), if to_down.is_none() => match record {
+                Ok(record) => to_down = Some((record, Instant::now() + IDLE_TIMEOUT)),
+                Err(_) => return Ok(()),
             },
+            permit = up_tx.reserve(), if to_up.is_some() => {
+                let (record, _) = to_up.take().expect("pending upstream record");
+                permit?.send(record);
+                idle_deadline = Instant::now() + IDLE_TIMEOUT;
+            }
+            permit = down_tx.reserve(), if to_down.is_some() => {
+                let (record, _) = to_down.take().expect("pending downstream record");
+                permit?.send(record);
+                idle_deadline = Instant::now() + IDLE_TIMEOUT;
+            }
         }
     }
-    Ok(())
 }
 
 async fn connect_upstream(inner: &Inner, hops: u8) -> Result<Link> {
@@ -310,122 +332,48 @@ async fn connect_upstream(inner: &Inner, hops: u8) -> Result<Link> {
         .max_frame_size(Some(MAX_RECORD));
     let (socket, _) =
         tokio_tungstenite::connect_async_with_config(request, Some(config), true).await?;
-    Ok(tungstenite_link(socket))
-}
-
-async fn send_cancellable<S>(sink: &mut S, message: Message, cancel: &CancellationToken) -> bool
-where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    tokio::select! {
-        _ = cancel.cancelled() => false,
-        result = sink.send(message) => result.is_ok(),
-    }
-}
-
-async fn forward_cancellable(
-    incoming: &crate::channel::Sender<Result<Vec<u8>>>,
-    record: Vec<u8>,
-    cancel: &CancellationToken,
-) -> bool {
-    tokio::select! {
-        _ = cancel.cancelled() => false,
-        result = incoming.send(Ok(record)) => result.is_ok(),
-    }
-}
-
-fn tungstenite_link(
-    socket: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> Link {
-    let (mut write, mut read) = socket.split();
-    let (link, mut outgoing, incoming, cancel) = Link::channels();
-    let done = cancel.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = done.cancelled() => break,
-                value = outgoing.recv() => match value {
-                    Some(b) => if !send_cancellable(&mut write, Message::Binary(b.into()), &done).await { break },
-                    None => break,
-                },
-                value = read.next() => match value {
-                    Some(Ok(Message::Binary(b))) if b.len() <= MAX_RECORD => {
-                        if !forward_cancellable(&incoming, b.to_vec(), &done).await { break }
-                    }
-                    Some(Ok(Message::Ping(b))) => {
-                        if !send_cancellable(&mut write, Message::Pong(b), &done).await { break }
-                    }
-                    Some(Ok(Message::Pong(_))) => {},
-                    _ => break,
-                }
-            }
-        }
-        done.cancel();
-    });
-    link
+    Ok(carrier::from_tungstenite(socket))
 }
 
 #[cfg(test)]
-mod cancellation_tests {
-    use super::{forward_cancellable, normalize_upstream, send_cancellable};
+mod tests {
+    use super::{forward_records, normalize_upstream, Link};
     use crate::profile::{Endpoint, Transport};
     use anyhow::Result;
-    use futures_util::Sink;
-    use std::{
-        io,
-        pin::Pin,
-        task::{Context, Poll},
-    };
     use tokio::time::{timeout, Duration};
-    use tokio_tungstenite::tungstenite::Message;
     use tokio_util::sync::CancellationToken;
 
-    struct BlockedSink;
-    impl Sink<Message> for BlockedSink {
-        type Error = io::Error;
-        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-        fn start_send(self: Pin<&mut Self>, _: Message) -> io::Result<()> {
-            Ok(())
-        }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
     #[tokio::test]
-    async fn saturated_websocket_writer_is_cancel_safe() -> Result<()> {
-        let cancel = CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let mut sink = BlockedSink;
-        let task = tokio::spawn(async move {
-            send_cancellable(&mut sink, Message::Binary(vec![1].into()), &task_cancel).await
-        });
-        tokio::task::yield_now().await;
-        cancel.cancel();
-        anyhow::ensure!(
-            !timeout(Duration::from_millis(200), task).await??,
-            "blocked WebSocket writer did not cancel"
-        );
+    async fn saturated_upload_allows_download_to_continue() -> Result<()> {
+        let (down, mut down_out, down_in, _) = Link::channels();
+        let (up, mut up_out, up_in, _) = Link::channels();
 
-        let cancel = CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let (tx, _rx) = crate::channel::bounded(1);
-        tx.send(Ok(vec![0])).await?;
-        let task =
-            tokio::spawn(async move { forward_cancellable(&tx, vec![1], &task_cancel).await });
-        tokio::task::yield_now().await;
-        cancel.cancel();
-        anyhow::ensure!(
-            !timeout(Duration::from_millis(200), task).await??,
-            "saturated receive queue did not cancel"
+        for i in 0..4 {
+            up.send(vec![i]).await?;
+            down_in.send(Ok(vec![i + 4])).await?;
+        }
+
+        let shutdown = CancellationToken::new();
+        let relay_shutdown = shutdown.clone();
+        let relay = tokio::spawn(async move { forward_records(down, up, &relay_shutdown).await });
+
+        // The relay has taken an upload record while its upstream send queue
+        // is still full. Make a response available before draining that queue.
+        drop(timeout(Duration::from_secs(1), down_in.reserve()).await??);
+        up_in.send(Ok(vec![9])).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(1), down_out.recv()).await?,
+            Some(vec![9]),
         );
+        for i in 0..8 {
+            assert_eq!(
+                timeout(Duration::from_secs(1), up_out.recv()).await?,
+                Some(vec![i]),
+            );
+        }
+
+        shutdown.cancel();
+        timeout(Duration::from_secs(1), relay).await???;
         Ok(())
     }
 

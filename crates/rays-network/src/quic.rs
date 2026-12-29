@@ -173,7 +173,7 @@ async fn connect_address(
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut endpoint = if crate::mac_egress::has_context() {
         let socket = crate::mac_egress::udp_socket(address.is_ipv4())
             .await?
@@ -187,7 +187,7 @@ async fn connect_address(
     } else {
         quinn::Endpoint::client(local)?
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut endpoint = quinn::Endpoint::client(local)?;
     endpoint.set_default_client_config(config);
     let server_name = ServerName::try_from(host).context("invalid QUIC server name")?;

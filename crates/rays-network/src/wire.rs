@@ -49,6 +49,11 @@ pub enum Frame {
     // Append-only: preserve the postcard discriminants used by v1 peers.
     Multiplex,
     MultiplexReady,
+    // Optional isolated-stream capability. Older peers reject only this probe stream.
+    PerformanceProbe,
+    PerformanceReady {
+        bytes: u32,
+    },
 }
 impl Frame {
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -61,5 +66,18 @@ impl Frame {
         let (value, rest) = postcard::take_from_bytes(b)?;
         ensure!(rest.is_empty(), "trailing frame bytes");
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    #[test]
+    fn performance_extension_preserves_existing_frame_discriminants() {
+        assert_eq!(Frame::Probe.encode().unwrap(), vec![0]);
+        assert_eq!(Frame::Multiplex.encode().unwrap(), vec![15]);
+        assert_eq!(Frame::MultiplexReady.encode().unwrap(), vec![16]);
+        assert_eq!(Frame::PerformanceProbe.encode().unwrap(), vec![17]);
+        assert!(Frame::decode(&[17, 0]).is_err());
     }
 }

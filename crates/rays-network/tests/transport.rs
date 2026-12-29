@@ -189,10 +189,23 @@ async fn audit_silent_websocket_peer_triggers_reconnect() -> Result<()> {
     anyhow::ensure!(&reply == b"alive", "control transfer failed");
     let initial = connections.load(Ordering::SeqCst);
     muted.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(40)).await;
+    // Recovery can first reuse a multiplexed carrier while its independent
+    // inactivity watchdog is pending. Count the flow recovery transition, not
+    // new TCP connections: a new logical stream need not open a new socket.
+    let mut status = client.status.clone();
+    let recovery_started = timeout(Duration::from_secs(38), async {
+        loop {
+            if status.borrow_and_update().state == "reconnecting" {
+                break;
+            }
+            status.changed().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
     let attempts = connections.load(Ordering::SeqCst) - initial;
     eprintln!(
-        "40 seconds of downstream silence: reconnect attempts={attempts}, status={}",
+        "Downstream silence: new carrier attempts={attempts}, status={}",
         client.status.borrow().state
     );
     muted.store(false, Ordering::SeqCst);
@@ -205,10 +218,8 @@ async fn audit_silent_websocket_peer_triggers_reconnect() -> Result<()> {
     echo_cancel.cancel();
     let _ = echo_task.await;
     server.stop().await;
-    anyhow::ensure!(
-        attempts > 0,
-        "35-second receive deadline was repeatedly canceled by heartbeat ticks"
-    );
+    recovery_started
+        .context("35-second receive deadline was repeatedly canceled by heartbeat ticks")??;
     recovery.context("original TCP flow did not recover after silence ended")??;
     anyhow::ensure!(&recovered == b"recovered", "recovered flow corrupted bytes");
     Ok(())

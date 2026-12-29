@@ -200,16 +200,24 @@ fn bind_physical<S: AsSocketHandle>(
     Ok(())
 }
 
-/// Connect a carrier using physical egress when a Linux VPN is active.
-#[cfg(target_os = "linux")]
+/// Keep tunnel carriers on physical egress when a desktop VPN changes default routes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn carrier_tcp(address: SocketAddr) -> std::io::Result<TcpStream> {
+    carrier_tcp_on(address, context().map_err(std::io::Error::other)?.as_ref()).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn carrier_tcp_on(
+    address: SocketAddr,
+    context: Option<&Context>,
+) -> std::io::Result<TcpStream> {
     let socket = if address.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    if let Some(context) = context().map_err(std::io::Error::other)? {
-        bind_physical(&socket, &context, address.is_ipv4()).map_err(std::io::Error::other)?;
+    if let Some(context) = context {
+        bind_physical(&socket, context, address.is_ipv4()).map_err(std::io::Error::other)?;
     }
     socket.connect(address).await
 }
@@ -429,6 +437,45 @@ mod tests {
     use super::*;
     use hickory_proto::rr::Record;
     use std::net::Ipv4Addr;
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn carrier_sockets_keep_the_selected_interface_for_both_address_families() {
+        let context = Context {
+            interface: LOOPBACK.into(),
+            dns_servers: vec!["127.0.0.1".parse().unwrap()],
+        };
+        let expected = std::num::NonZeroU32::new(interface_index(LOOPBACK).unwrap());
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut client = carrier_tcp_on(address, Some(&context)).await.unwrap();
+            let bound = if address.is_ipv4() {
+                SockRef::from(&client).device_index_v4().unwrap()
+            } else {
+                SockRef::from(&client).device_index_v6().unwrap()
+            };
+            assert_eq!(
+                bound, expected,
+                "carrier must not follow a later default-route change"
+            );
+            let (mut peer, _) = listener.accept().await.unwrap();
+            client.write_all(b"bound").await.unwrap();
+            let mut bytes = [0; 5];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"bound");
+        }
+        let missing = Context {
+            interface: "rays-missing".into(),
+            ..context
+        };
+        assert!(
+            carrier_tcp_on("127.0.0.1:9".parse().unwrap(), Some(&missing))
+                .await
+                .is_err(),
+            "a missing physical interface must not silently use the VPN route"
+        );
+    }
 
     fn response(id: u16, qname: &Name, record_type: RecordType, answers: Vec<Record>) -> Vec<u8> {
         let mut message = Message::response(id, OpCode::Query);

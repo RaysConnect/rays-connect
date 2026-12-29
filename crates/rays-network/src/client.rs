@@ -43,6 +43,99 @@ impl Default for ClientStatus {
         }
     }
 }
+
+/// Recovery belongs to a logical flow. A single retry must not advertise that
+/// every other established TCP flow has lost its connection.
+#[derive(Default)]
+struct FlowCounts {
+    established: usize,
+    recovering: usize,
+    recovery_attempts: u64,
+}
+struct FlowActivity {
+    counts: Arc<std::sync::Mutex<FlowCounts>>,
+    status: watch::Sender<ClientStatus>,
+    recovering: bool,
+}
+impl FlowActivity {
+    fn new(pool: &CarrierPool, status: &watch::Sender<ClientStatus>) -> Self {
+        pool.activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .established += 1;
+        Self {
+            counts: pool.activity.clone(),
+            status: status.clone(),
+            recovering: false,
+        }
+    }
+    fn recovery(&mut self, recovering: bool) {
+        if self.recovering == recovering {
+            return;
+        }
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        if recovering {
+            counts.recovering += 1;
+            counts.recovery_attempts = counts.recovery_attempts.saturating_add(1);
+        } else {
+            counts.recovering = counts.recovering.saturating_sub(1);
+        }
+        self.recovering = recovering;
+        self.status.send_modify(|v| {
+            v.state = if counts.recovering == counts.established {
+                "reconnecting"
+            } else {
+                "connected"
+            }
+            .into();
+        });
+    }
+}
+impl Drop for FlowActivity {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        counts.established = counts.established.saturating_sub(1);
+        if self.recovering {
+            counts.recovering = counts.recovering.saturating_sub(1);
+        }
+        self.status.send_modify(|v| {
+            v.state = if counts.established == 0 {
+                "ready"
+            } else if counts.recovering == counts.established {
+                "reconnecting"
+            } else {
+                "connected"
+            }
+            .into();
+        });
+    }
+}
+
+/// ACKs cannot be read while a bounded download is waiting on the local app.
+/// Exclude that local backpressure from the upload path's progress allowance.
+struct UploadProgress {
+    deadline: tokio::time::Instant,
+    paused: Option<tokio::time::Instant>,
+}
+impl UploadProgress {
+    fn new() -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(15),
+            paused: None,
+        }
+    }
+    fn progress(&mut self) {
+        self.deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        self.paused = None;
+    }
+    fn local_backpressure(&mut self, blocked: bool, now: tokio::time::Instant) {
+        if blocked {
+            self.paused.get_or_insert(now);
+        } else if let Some(start) = self.paused.take() {
+            self.deadline += now - start;
+        }
+    }
+}
 pub struct ClientHandle {
     pub cancel: CancellationToken,
     pub status: watch::Receiver<ClientStatus>,
@@ -387,6 +480,26 @@ async fn serve_socks(
             return Err(e);
         }
     };
+    let mut flow_endpoint = endpoint.clone();
+    let response_check = profile.manual_endpoint.is_none()
+        && profile
+            .endpoints
+            .iter()
+            .any(|e| e.id == endpoint && e.transport != crate::Transport::HttpsPolling)
+        && match profile.endpoints.iter().find(|e| e.id == endpoint) {
+            Some(endpoint) => pool.setup_budget(&profile, endpoint).await < Duration::from_secs(30),
+            None => false,
+        };
+    let mut response_checked = false;
+    let mut response_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut response_probe: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>,
+    > = None;
+    let mut transfer_sample = crate::adaptive::TransferSample::default();
+    let mut request_started = None::<Instant>;
+    let mut first_byte_delay = None::<Duration>;
+    let mut resumed_flow = false;
+    let mut activity = FlowActivity::new(&pool, &status);
     socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
     socket.set_nodelay(true)?;
     status.send_modify(|v| {
@@ -399,36 +512,61 @@ async fn serve_socks(
     let mut uploaded = 0u64;
     let mut downloaded = 0u64;
     let mut acknowledged = 0u64;
+    let mut upload_progress = UploadProgress::new();
     let mut up_fin = false;
     let mut down_fin = false;
     let mut sent = 0u64;
     let mut sent_fin = false;
-    let mut ack_pending = false;
+    let mut download_ack_at = None;
+    let mut advertised_download = 0;
     let mut pong_pending = false;
     let mut ping_pending = false;
     // One bounded local write, polled alongside carrier output. A slow local
     // consumer must not prevent the upload pump from draining its queues.
     let mut download_chunk: Vec<u8> = Vec::new();
     let mut download_position = 0usize;
+    let mut local_write_started = Instant::now();
     let mut download_deadline = tokio::time::Instant::now();
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     loop {
-        if up_fin && down_fin && acknowledged == uploaded && sent_fin && !ack_pending {
+        if up_fin && down_fin && acknowledged == uploaded && sent_fin && download_ack_at.is_none() {
             return Ok(());
         }
         let outgoing = session.link.tx.clone();
+        upload_progress.local_backpressure(!download_chunk.is_empty(), tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        let ack_ready = download_ack_at.is_some_and(|deadline| deadline <= now);
         let has_output =
-            ack_pending || pong_pending || ping_pending || sent < uploaded || (up_fin && !sent_fin);
+            ack_ready || pong_pending || ping_pending || sent < uploaded || (up_fin && !sent_fin);
         let event: Result<Option<Frame>> = tokio::select! {
+            _ = tokio::time::sleep_until(download_ack_at.unwrap_or(now)),
+                if download_ack_at.is_some() && !ack_ready => Ok(None),
             _=tokio::time::sleep_until(download_deadline), if !download_chunk.is_empty()=>bail!("local download consumer stalled"),
+            _=tokio::time::sleep_until(upload_progress.deadline), if uploaded > acknowledged && download_chunk.is_empty() => Err(anyhow!("upload acknowledgement stalled")),
+            _ = tokio::time::sleep_until(response_deadline),
+                if response_check && !response_checked && response_probe.is_none()
+                    && uploaded > 0 && !down_fin && download_chunk.is_empty() => {
+                response_checked = true;
+                if let Some(peer) = session.peer.clone().filter(|_| profiles.borrow().endpoints.iter()
+                    .any(|e| e.id == flow_endpoint && e.transport != crate::Transport::HttpsPolling)) {
+                    response_probe = Some(Box::pin(probe_carrier(peer)));
+                }
+                Ok(None)
+            },
+            checked = async { response_probe.as_mut().expect("active health probe").await },
+                if response_probe.is_some() && download_chunk.is_empty() => {
+                response_probe = None;
+                checked.map(|_| None)
+            },
             // Reserving capacity is cancellation-safe. Encrypt only after the
             // permit wins so a canceled branch cannot consume a Noise nonce.
             permit = outgoing.reserve(), if has_output => {
                 match permit {
                     Err(_) => Err(anyhow!("carrier closed")),
                     Ok(permit) => {
-                        let frame = if ack_pending {
-                            ack_pending = false;
+                        let frame = if ack_ready {
+                            download_ack_at = None;
+                            advertised_download = downloaded;
                             Frame::Ack { offset: downloaded }
                         } else if pong_pending {
                             pong_pending = false;
@@ -437,6 +575,7 @@ async fn serve_socks(
                             ping_pending = false;
                             Frame::Ping
                         } else if sent < uploaded {
+                            request_started.get_or_insert_with(Instant::now);
                             let (offset, bytes) = pending.iter().find(|(o,b)| *o + b.len() as u64 > sent)
                                 .ok_or_else(|| anyhow!("upload replay gap"))?;
                             let start = (sent - offset) as usize;
@@ -460,6 +599,12 @@ async fn serve_socks(
                 let n = bytes.len();
                 if n == 0 { up_fin = true; }
                 else {
+                    if uploaded == acknowledged {
+                        upload_progress.progress();
+                        response_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        response_checked = false;
+                        response_probe = None;
+                    }
                     pending.push_back((uploaded, bytes));
                     uploaded += n as u64;
                 }
@@ -467,6 +612,7 @@ async fn serve_socks(
             },
             written = writer.write(&download_chunk[download_position..]), if !download_chunk.is_empty() => {
                 let n = written?;
+                if local_write_started.elapsed() > Duration::from_millis(100) { transfer_sample.backpressure(); }
                 ensure!(n > 0, "local download socket closed");
                 download_position += n;
                 download_deadline=tokio::time::Instant::now()+Duration::from_secs(30);
@@ -474,7 +620,14 @@ async fn serve_socks(
                 if download_position == download_chunk.len() {
                     download_chunk = Vec::new();
                     download_position = 0;
-                    ack_pending = true;
+                    // A cumulative ACK retires multiple records from the peer's
+                    // replay window. Flush small tails even if no more data arrives.
+                    let now = tokio::time::Instant::now();
+                    if advertised_download == 0 || downloaded - advertised_download >= 4 * CHUNK as u64 {
+                        download_ack_at = Some(now);
+                    } else {
+                        download_ack_at.get_or_insert(now + Duration::from_millis(15));
+                    }
                 }
                 Ok(None)
             },
@@ -493,10 +646,33 @@ async fn serve_socks(
                     .ok_or_else(|| anyhow!("offset overflow"))?;
                 ensure!(!down_fin || end <= downloaded, "download already closed");
                 if end > downloaded {
+                    response_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    response_checked = false;
+                    response_probe = None;
+                    let now = Instant::now();
+                    if let Some(start) = request_started {
+                        first_byte_delay.get_or_insert(now.duration_since(start));
+                    }
+                    transfer_sample.received((end - downloaded) as usize, now);
+                    if !resumed_flow {
+                        if let (Some(first), Some((elapsed, bytes))) =
+                            (first_byte_delay, transfer_sample.checkpoint())
+                        {
+                            pool.performance.lock().unwrap().record(
+                                &flow_endpoint,
+                                first,
+                                elapsed,
+                                bytes,
+                                true,
+                                now,
+                            );
+                        }
+                    }
                     download_chunk = bytes[(downloaded - offset) as usize..].to_vec();
+                    local_write_started = Instant::now();
                     download_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
                 } else {
-                    ack_pending = true;
+                    download_ack_at = Some(tokio::time::Instant::now());
                 }
             }
             Ok(Some(Frame::Ack { offset })) => {
@@ -504,6 +680,12 @@ async fn serve_socks(
                     offset >= acknowledged && offset <= sent,
                     "invalid upload acknowledgement"
                 );
+                if offset > acknowledged {
+                    upload_progress.progress();
+                    response_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    response_checked = false;
+                    response_probe = None;
+                }
                 acknowledged = offset;
                 while pending
                     .front()
@@ -516,6 +698,23 @@ async fn serve_socks(
                 ensure!(offset == downloaded, "invalid download final offset");
                 writer.shutdown().await?;
                 down_fin = true;
+                if downloaded > advertised_download {
+                    download_ack_at = Some(tokio::time::Instant::now());
+                }
+                if !resumed_flow {
+                    if let (Some(first), Some((elapsed, bytes))) =
+                        (first_byte_delay, transfer_sample.sample())
+                    {
+                        pool.performance.lock().unwrap().record(
+                            &flow_endpoint,
+                            first,
+                            elapsed,
+                            bytes,
+                            true,
+                            Instant::now(),
+                        );
+                    }
+                }
             }
             Ok(Some(Frame::Ping)) => pong_pending = true,
             Ok(Some(Frame::Resumed { uploaded: offset })) => {
@@ -524,8 +723,25 @@ async fn serve_socks(
             Ok(Some(Frame::Pong)) | Ok(None) => {}
             Ok(Some(Frame::Error { code })) => bail!("remote rejected flow: {code}"),
             Ok(Some(_)) => bail!("unexpected frame"),
-            Err(_) => {
-                let (resumed, remote_uploaded) = Box::pin(resume_with_retry(
+            Err(error) => {
+                // A failed stream does not terminate unrelated sessions. Resume only this flow.
+                crate::diagnostics::record(
+                    0,
+                    if error.to_string() == "upload acknowledgement stalled" {
+                        "flow_upload_progress_stalled"
+                    } else if error.to_string() == "warm carrier unresponsive" {
+                        "flow_progress_carrier_unresponsive"
+                    } else {
+                        "flow_receive_failed"
+                    },
+                );
+                pool.performance
+                    .lock()
+                    .unwrap()
+                    .failed(&flow_endpoint, Instant::now());
+                resumed_flow = true;
+                activity.recovery(true);
+                let (resumed, remote_uploaded, resumed_endpoint) = Box::pin(resume_with_retry(
                     &profiles,
                     &id,
                     &secret,
@@ -537,6 +753,13 @@ async fn serve_socks(
                 ))
                 .await?;
                 session = resumed;
+                response_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                response_checked = false;
+                response_probe = None;
+                activity.recovery(false);
+                crate::diagnostics::record(0, "flow_resumed");
+                flow_endpoint = resumed_endpoint;
+                upload_progress.progress();
                 // Resume requested exactly the bytes already written locally.
                 // Discard any unwritten suffix from the old carrier; the new
                 // carrier will replay it, preserving a single receive cursor.
@@ -553,7 +776,7 @@ async fn serve_socks(
                     pending.pop_front();
                 }
                 sent_fin = false;
-                ack_pending = true;
+                download_ack_at = Some(tokio::time::Instant::now());
                 pong_pending = false;
                 ping_pending = false;
             }
@@ -569,8 +792,11 @@ struct PoolEntry {
     failed: bool,
 }
 struct CarrierPool {
+    activity: Arc<std::sync::Mutex<FlowCounts>>,
+    performance: std::sync::Mutex<crate::adaptive::Performance>,
     polling_cursor: std::sync::atomic::AtomicUsize,
     last_cold_probe: Mutex<Instant>,
+    cold_seen: Mutex<std::collections::HashSet<String>>,
     stalled_until: Mutex<HashMap<String, Instant>>,
     peers: Mutex<HashMap<String, Arc<Mutex<Option<PoolEntry>>>>>,
     cancel: CancellationToken,
@@ -578,8 +804,11 @@ struct CarrierPool {
 impl CarrierPool {
     fn new(cancel: CancellationToken) -> Self {
         Self {
+            activity: Arc::new(std::sync::Mutex::new(FlowCounts::default())),
+            performance: std::sync::Mutex::new(crate::adaptive::Performance::default()),
             polling_cursor: std::sync::atomic::AtomicUsize::new(0),
             last_cold_probe: Mutex::new(Instant::now()),
+            cold_seen: Mutex::new(Default::default()),
             stalled_until: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             cancel,
@@ -645,6 +874,7 @@ impl CarrierPool {
             let mut session = Session {
                 link: peer.open().await?,
                 cipher: Cipher::multiplexed(),
+                peer: None,
                 // The outer timeout bounds the entire probe, including open.
                 receive_deadline: tokio::time::Instant::now() + Duration::from_secs(35),
             };
@@ -684,10 +914,13 @@ impl CarrierPool {
         let endpoints = profile.selected_endpoints();
         let preferred = endpoints.first().map(|e| e.transport);
         let mut ranked = Vec::with_capacity(endpoints.len());
+        let now = Instant::now();
         for (index, endpoint) in endpoints.into_iter().enumerate() {
             let warm = self.existing(endpoint).await.is_some();
             ranked.push((
-                profile.manual_endpoint.is_none() && self.stalled(endpoint).await,
+                profile.manual_endpoint.is_none()
+                    && (self.stalled(endpoint).await
+                        || !self.performance.lock().unwrap().eligible(&endpoint.id, now)),
                 carrier_reuse_rank(endpoint.transport, preferred, warm),
                 index,
                 endpoint,
@@ -695,7 +928,8 @@ impl CarrierPool {
         }
         // Reuse within the measured preferred transport class. A warm polling
         // fallback must not permanently prevent recovery to qualified streaming.
-        ranked.sort_by_key(|(stalled, rank, index, _)| (*stalled, *rank, *index));
+        // Keep both setup-stall and performance cooldowns; manual pins still have one candidate.
+        ranked.sort_by_key(|(cooldown, rank, index, _)| (*cooldown, *rank, *index));
         ranked
             .into_iter()
             .map(|(_, _, _, endpoint)| endpoint)
@@ -857,6 +1091,7 @@ impl CarrierPool {
             Ok(Session {
                 link,
                 cipher: Cipher::multiplexed(),
+                peer: Some(peer),
                 receive_deadline: tokio::time::Instant::now() + Duration::from_secs(35),
             })
         } else {
@@ -864,12 +1099,63 @@ impl CarrierPool {
         }
     }
 }
+// Slow streaming flows probe the exact carrier shard without opening a
+// destination or consuming another Worker upgrade.
+async fn probe_carrier_reply(peer: &crate::multiplex::Client) -> Result<()> {
+    timeout(Duration::from_secs(1), async {
+        let mut probe = Session {
+            link: peer.open().await?,
+            cipher: Cipher::multiplexed(),
+            peer: None,
+            receive_deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+        };
+        probe.send(&Frame::Probe).await?;
+        ensure!(
+            matches!(probe.recv().await?, Frame::Pong),
+            "carrier probe rejected"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+async fn probe_carrier(peer: crate::multiplex::Client) -> Result<()> {
+    let received = peer.received_bytes();
+    let replied = probe_carrier_reply(&peer).await.is_ok();
+    // A congested streaming carrier may deliver DATA before its probe reply.
+    // Preserve that progressing carrier just as the H2 heartbeat does; one late
+    // probe must not send every flow into simultaneous recovery.
+    let progressing = !peer.is_closed() && peer.received_bytes() != received;
+    if !replied && progressing {
+        crate::diagnostics::record(0, "health_probe_carrier_progressing");
+    }
+    ensure!(replied || progressing, "warm carrier unresponsive");
+    Ok(())
+}
+async fn carrier_health_failure(peer: Option<crate::multiplex::Client>) -> Result<Frame> {
+    if let Some(peer) = peer {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        probe_carrier(peer).await?;
+    }
+    // Responsive carriers retain the destination's normal deadline.
+    std::future::pending::<Result<Frame>>().await
+}
+
 struct Session {
     link: Link,
     cipher: Cipher,
+    peer: Option<crate::multiplex::Client>,
     receive_deadline: tokio::time::Instant,
 }
 impl Session {
+    async fn recv_open_reply(&mut self, check_carrier: bool) -> Result<Frame> {
+        let peer = self.peer.clone().filter(|_| check_carrier);
+        tokio::select! {
+            biased;
+            reply = self.recv() => reply,
+            failed = carrier_health_failure(peer) => failed,
+        }
+    }
     async fn send(&mut self, f: &Frame) -> Result<()> {
         self.link.send(self.cipher.encrypt(&f.encode()?)?).await
     }
@@ -949,6 +1235,10 @@ async fn open_datagram_session(profile: &Profile, pool: &CarrierPool) -> Result<
             match timeout(budget, attempt).await {
                 Ok(result) => result,
                 Err(_) => {
+                    pool.performance
+                        .lock()
+                        .unwrap()
+                        .failed(&endpoint.id, Instant::now());
                     pool.defer_stalled(endpoint).await;
                     Err(anyhow!("warm carrier setup stalled"))
                 }
@@ -975,6 +1265,7 @@ async fn authenticate(profile: &Profile, endpoint: &Endpoint) -> Result<Session>
     let mut s = Session {
         link,
         cipher: Cipher::new(handshake.into_stateless_transport_mode()?),
+        peer: None,
         receive_deadline: tokio::time::Instant::now() + Duration::from_secs(35),
     };
     s.send(&Frame::Auth {
@@ -989,6 +1280,45 @@ async fn open_session(
     port: u16,
     pool: &CarrierPool,
 ) -> Result<(Session, String, String, String)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut first = true;
+    loop {
+        let mut rejected = false;
+        let attempt = open_session_once(profile, host, port, pool, &mut rejected);
+        let result = if first {
+            attempt.await
+        } else {
+            tokio::time::timeout_at(deadline, attempt)
+                .await
+                .map_err(|_| anyhow!("endpoint recovery deadline elapsed"))?
+        };
+        if result.is_ok()
+            || rejected
+            || profile.manual_endpoint.is_some()
+            || tokio::time::Instant::now() >= deadline
+        {
+            return result;
+        }
+        if first {
+            crate::diagnostics::record(0, "flow_setup_waiting_for_recovery");
+        }
+        first = false;
+        // A radio handoff can leave every carrier in shared failure backoff.
+        // Keep the new application's socket open while that backoff expires,
+        // without another handshake per caller or retries of a remote rejection.
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + Duration::from_millis(200)).min(deadline),
+        )
+        .await;
+    }
+}
+async fn open_session_once(
+    profile: &Profile,
+    host: &str,
+    port: u16,
+    pool: &CarrierPool,
+    rejected: &mut bool,
+) -> Result<(Session, String, String, String)> {
     for endpoint in pool.preferred_endpoints(profile).await {
         let budget = pool.setup_budget(profile, endpoint).await;
         let attempt = async {
@@ -998,15 +1328,45 @@ async fn open_session(
                 port,
             })
             .await?;
-            match timeout(Duration::from_secs(30), s.recv()).await?? {
+            let reply = timeout(
+                Duration::from_secs(30),
+                s.recv_open_reply(
+                    budget < Duration::from_secs(30)
+                        && endpoint.transport != crate::Transport::HttpsPolling,
+                ),
+            )
+            .await?;
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) => {
+                    // Older servers close only the logical stream on target
+                    // refusal. A live multiplex peer distinguishes that from
+                    // loss of the carrier; do not keep retrying the destination.
+                    if error.to_string() != "warm carrier unresponsive" {
+                        *rejected |= match &s.peer {
+                            Some(peer) => probe_carrier_reply(peer).await.is_ok(),
+                            None => true,
+                        };
+                    }
+                    return Err(error);
+                }
+            };
+            match reply {
                 Frame::Opened { id, secret } => Ok((s, id, secret, endpoint.id.clone())),
-                _ => bail!("open rejected"),
+                _ => {
+                    *rejected = true;
+                    bail!("open rejected");
+                }
             }
         };
         let attempt = if budget < Duration::from_secs(30) {
             match timeout(budget, attempt).await {
                 Ok(result) => result,
                 Err(_) => {
+                    pool.performance
+                        .lock()
+                        .unwrap()
+                        .failed(&endpoint.id, Instant::now());
                     pool.defer_stalled(endpoint).await;
                     Err(anyhow!("warm carrier setup stalled"))
                 }
@@ -1014,6 +1374,17 @@ async fn open_session(
         } else {
             attempt.await
         };
+        if attempt
+            .as_ref()
+            .is_err_and(|error| error.to_string() == "warm carrier unresponsive")
+        {
+            crate::diagnostics::record(0, "flow_setup_carrier_unresponsive");
+            pool.performance
+                .lock()
+                .unwrap()
+                .failed(&endpoint.id, Instant::now());
+            pool.defer_stalled(endpoint).await;
+        }
         if let Ok(v) = attempt {
             return Ok(v);
         }
@@ -1030,8 +1401,7 @@ async fn resume_with_retry(
     uploaded: u64,
     status: &watch::Sender<ClientStatus>,
     pool: &CarrierPool,
-) -> Result<(Session, u64)> {
-    status.send_modify(|v| v.state = "reconnecting".into());
+) -> Result<(Session, u64, String)> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(25) {
         let profile = profiles.borrow().clone();
@@ -1067,10 +1437,9 @@ async fn resume_with_retry(
             .await;
             if let Ok(Ok(s)) = attempt {
                 status.send_modify(|v| {
-                    v.state = "connected".into();
                     v.endpoint = Some(endpoint.id.clone());
                 });
-                return Ok(s);
+                return Ok((s.0, s.1, endpoint.id.clone()));
             }
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1360,7 +1729,7 @@ async fn probe_endpoint(profile: &Profile, endpoint: &Endpoint) -> Result<Durati
 pub async fn probe_profile(profile: &Profile) -> Result<Duration> {
     profile.validate()?;
     profile.ensure_policy_current()?;
-    let best = race_candidates(profile, None)
+    let best = race_candidates(profile, None, true)
         .await
         .into_iter()
         .map(|(_, elapsed)| elapsed)
@@ -1408,7 +1777,11 @@ async fn score_candidate(
 /// not monopolize all negotiation slots. Stagger further groups while no reply
 /// arrives, never exceeding the 16-endpoint profile cap. No application data
 /// or target CONNECT is sent in parallel.
-async fn race_candidates(profile: &Profile, pool: Option<&CarrierPool>) -> Vec<(String, Duration)> {
+async fn race_candidates(
+    profile: &Profile,
+    pool: Option<&CarrierPool>,
+    stop_early: bool,
+) -> Vec<(String, Duration)> {
     use futures_util::{stream::FuturesUnordered, StreamExt};
     use tokio::time::{sleep_until, Instant};
     const STEP: Duration = Duration::from_millis(250);
@@ -1445,7 +1818,7 @@ async fn race_candidates(profile: &Profile, pool: Option<&CarrierPool>) -> Vec<(
                 polling_started = true;
             }
             if running.len() >= limit {
-                if !qualified {
+                if !qualified || !stop_early {
                     wake = wake.min(next_batch);
                 }
                 break;
@@ -1461,7 +1834,12 @@ async fn race_candidates(profile: &Profile, pool: Option<&CarrierPool>) -> Vec<(
                 let Some(observation) = result else { break; };
                 if observation.1 != Duration::MAX && !qualified {
                     qualified = true;
-                    deadline = deadline.min(Instant::now() + STEP);
+                    if stop_early { deadline = deadline.min(Instant::now() + STEP); }
+                }
+                if let Some(pool) = pool {
+                    if profile.endpoints.iter().any(|e| e.id == observation.0 && !e.transport.is_polling()) {
+                        pool.cold_seen.lock().await.insert(observation.0.clone());
+                    }
                 }
                 scores.push(observation);
             }
@@ -1481,9 +1859,174 @@ async fn measure_candidates(profile: &Profile, pool: &CarrierPool) -> Profile {
 }
 
 async fn qualify_candidates(profile: &Profile, pool: &CarrierPool) -> (Profile, bool) {
+    let (mut selected, qualified) = measure_candidates_latency(profile, pool).await;
+    if !qualified || profile.manual_endpoint.is_some() {
+        return (selected, qualified);
+    }
+    let mut all: Vec<String> = selected.endpoints.iter().map(|e| e.id.clone()).collect();
+    if let Some(current) = profile.endpoints.first() {
+        if let Some(index) = all.iter().position(|id| id == &current.id) {
+            let id = all.remove(index);
+            all.insert(0, id);
+        }
+    }
+    let mut streaming = Vec::new();
+    // Bulk sampling must never warm a silent route or delay initial readiness.
+    for id in &all {
+        if let Some(endpoint) = selected
+            .endpoints
+            .iter()
+            .find(|e| &e.id == id && !e.transport.is_polling())
+        {
+            if pool.existing(endpoint).await.is_some() {
+                streaming.push(id.clone());
+            }
+        }
+    }
+    if streaming.len() < 2 {
+        return (selected, qualified);
+    }
+    let comparisons = {
+        let mut performance = pool.performance.lock().unwrap();
+        performance.retain(&all);
+        use std::hash::{Hash, Hasher};
+        for endpoint in &selected.endpoints {
+            if let Ok(bytes) = serde_json::to_vec(endpoint) {
+                let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+                bytes.hash(&mut fingerprint);
+                performance.version(&endpoint.id, fingerprint.finish());
+            }
+        }
+        performance
+            .comparison(&streaming, Instant::now())
+            .unwrap_or_default()
+    };
+    // Sequential bounded samples avoid competing with each other for the same bandwidth.
+    // Only streaming transports are sampled; polling keeps passive observations and ping fallback.
+    for id in comparisons {
+        if let Some(endpoint) = selected.endpoints.iter().find(|e| e.id == id) {
+            let result = timeout(
+                Duration::from_secs(6),
+                performance_probe(&selected, endpoint, pool),
+            )
+            .await;
+            let mut performance = pool.performance.lock().unwrap();
+            match result {
+                Ok(Ok(Some((first, elapsed)))) => performance.record(
+                    &id,
+                    first,
+                    elapsed,
+                    crate::adaptive::PROBE_BYTES,
+                    false,
+                    Instant::now(),
+                ),
+                Ok(Ok(None)) => {} // busy or older server: retain normal transport selection
+                _ if selected.endpoints.first().is_some_and(|e| e.id == id) => {
+                    performance.failed(&id, Instant::now())
+                }
+                _ => performance.cooldown(&id, Instant::now()),
+            }
+        }
+    }
+    let preference = {
+        let mut performance = pool.performance.lock().unwrap();
+        let now = Instant::now();
+        let preferred = performance.preferred(now);
+        let current = preferred
+            .as_deref()
+            .or_else(|| selected.endpoints.first().map(|e| e.id.as_str()));
+        let mut ranking = all.clone();
+        if let Some(index) = current.and_then(|id| ranking.iter().position(|key| key == id)) {
+            let id = ranking.remove(index);
+            ranking.insert(0, id);
+        }
+        performance.choose(&ranking, now).or(preferred)
+    };
+    if let Some(id) = preference {
+        if let Some(index) = selected.endpoints.iter().position(|e| e.id == id) {
+            if index != 0 {
+                selected.endpoints.swap(0, index);
+                crate::diagnostics::record(0, "performance_endpoint_selected");
+            }
+        }
+    }
+    (selected, qualified)
+}
+
+async fn performance_probe(
+    profile: &Profile,
+    endpoint: &Endpoint,
+    pool: &CarrierPool,
+) -> Result<Option<(Duration, Duration)>> {
+    let mut session = pool.session_at(profile, endpoint, 0).await?;
+    let begin = Instant::now();
+    session.send(&Frame::PerformanceProbe).await?;
+    let ready = session.recv().await;
+    match ready {
+        Ok(Frame::PerformanceReady { bytes }) if bytes as usize == crate::adaptive::PROBE_BYTES => {
+        }
+        Ok(Frame::Error { code }) if code == "performance_busy" => {
+            crate::diagnostics::record(0, "performance_probe_limited");
+            return Ok(None);
+        }
+        _ => {
+            // Extension rejection on an isolated stream must not cool down an otherwise healthy v1 carrier.
+            if pool.probe_existing(endpoint).await.is_ok() {
+                pool.performance
+                    .lock()
+                    .unwrap()
+                    .unsupported(&endpoint.id, Instant::now());
+                crate::diagnostics::record(0, "performance_probe_unsupported");
+                return Ok(None);
+            }
+            bail!("performance negotiation failed");
+        }
+    }
+    let mut received = 0usize;
+    let mut first = None;
+    loop {
+        match session.recv().await? {
+            Frame::Data { offset, bytes } => {
+                ensure!(
+                    offset == received as u64 && !bytes.is_empty() && bytes.len() <= CHUNK,
+                    "invalid performance data"
+                );
+                received = received
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| anyhow!("performance overflow"))?;
+                ensure!(
+                    received <= crate::adaptive::PROBE_BYTES,
+                    "performance response too large"
+                );
+                first.get_or_insert_with(|| begin.elapsed());
+            }
+            Frame::Fin { offset } => {
+                ensure!(
+                    received == crate::adaptive::PROBE_BYTES && offset == received as u64,
+                    "incomplete performance sample"
+                );
+                let first = first.ok_or_else(|| anyhow!("empty performance sample"))?;
+                let transfer = begin
+                    .elapsed()
+                    .saturating_sub(first)
+                    .max(Duration::from_micros(1));
+                session.send(&Frame::Ack { offset }).await?;
+                ensure!(
+                    matches!(session.recv().await?, Frame::Pong),
+                    "performance receipt not confirmed"
+                );
+                crate::diagnostics::record(0, "performance_probe_completed");
+                return Ok(Some((first, transfer)));
+            }
+            _ => bail!("unexpected performance response"),
+        }
+    }
+}
+
+async fn measure_candidates_latency(profile: &Profile, pool: &CarrierPool) -> (Profile, bool) {
     use futures_util::{stream, StreamExt};
     if profile.manual_endpoint.is_some() {
-        let valid = race_candidates(profile, Some(pool))
+        let valid = race_candidates(profile, Some(pool), true)
             .await
             .into_iter()
             .any(|(_, elapsed)| elapsed != Duration::MAX);
@@ -1492,6 +2035,22 @@ async fn qualify_candidates(profile: &Profile, pool: &CarrierPool) -> (Profile, 
             valid && profile.ensure_policy_current().is_ok(),
         );
     }
+    let cold_age = pool.last_cold_probe.lock().await.elapsed();
+    let seen = {
+        let mut seen = pool.cold_seen.lock().await;
+        if cold_age >= Duration::from_secs(15 * 60) {
+            seen.clear();
+        }
+        seen.retain(|id| profile.endpoints.iter().any(|e| &e.id == id));
+        seen.clone()
+    };
+    // An outer deadline can cancel later candidates before their inner timeout.
+    // Keep those candidates pending; a single warm carrier must not hide them.
+    let incomplete = profile
+        .endpoints
+        .iter()
+        .any(|e| e.transport != crate::Transport::HttpsPolling && !seen.contains(&e.id));
+    let mut warm_scores = Vec::new();
     // A healthy authenticated streaming carrier can be measured without a
     // new provider invocation. Requalify cold alternatives every 15 minutes,
     // or immediately when all warm carriers fail. Healthy polling fallbacks
@@ -1514,7 +2073,15 @@ async fn qualify_candidates(profile: &Profile, pool: &CarrierPool) -> (Profile, 
             .filter_map(std::future::ready)
             .collect()
             .await;
-        if let Some(&(best, best_latency)) = live.iter().min_by_key(|(_, latency)| *latency) {
+        warm_scores.extend(
+            live.iter()
+                .map(|(index, latency)| (profile.endpoints[*index].id.clone(), *latency)),
+        );
+        if let Some(&(best, best_latency)) = live
+            .iter()
+            .min_by_key(|(_, latency)| *latency)
+            .filter(|_| !incomplete)
+        {
             let keep = live
                 .iter()
                 .find(|(index, _)| *index == 0)
@@ -1529,7 +2096,7 @@ async fn qualify_candidates(profile: &Profile, pool: &CarrierPool) -> (Profile, 
     // A healthy polling fallback must not spend new Worker upgrades testing
     // blocked streaming paths every 30 seconds. Failed carriers bypass this
     // quiet period; actual flow establishment still tries signed alternatives.
-    if pool.last_cold_probe.lock().await.elapsed() < Duration::from_secs(300) {
+    if !incomplete && pool.last_cold_probe.lock().await.elapsed() < Duration::from_secs(300) {
         for (index, endpoint) in profile
             .endpoints
             .iter()
@@ -1544,7 +2111,41 @@ async fn qualify_candidates(profile: &Profile, pool: &CarrierPool) -> (Profile, 
         }
     }
     *pool.last_cold_probe.lock().await = Instant::now();
-    let scores = race_candidates(profile, Some(pool)).await;
+    let mut scores = warm_scores;
+    // Use the current staggered race; completed observations advance the pending sweep.
+    // Once a working carrier is warm, spend the next bounded round on routes
+    // whose prior staggered race was cancelled, rather than letting that same
+    // fast carrier cancel every later alternative. Never delay first readiness.
+    let mut discovery = profile.clone();
+    let continuing_sweep = incomplete && !scores.is_empty();
+    if continuing_sweep {
+        discovery.endpoints.retain(|endpoint| {
+            !endpoint.transport.is_polling()
+                && !seen.contains(&endpoint.id)
+                && !scores.iter().any(|(id, _)| id == &endpoint.id)
+        });
+    }
+    let observed = if discovery.endpoints.is_empty() {
+        Vec::new()
+    } else {
+        race_candidates(&discovery, Some(pool), !continuing_sweep).await
+    };
+    for (id, elapsed) in observed {
+        if profile
+            .endpoints
+            .iter()
+            .any(|e| e.id == id && !e.transport.is_polling())
+        {
+            pool.cold_seen.lock().await.insert(id.clone());
+        }
+        if let Some(existing) = scores.iter_mut().find(|(key, _)| *key == id) {
+            if elapsed != Duration::MAX {
+                existing.1 = elapsed;
+            }
+        } else {
+            scores.push((id, elapsed));
+        }
+    }
     let mut selected = profile.clone();
     selected.endpoints.sort_by_key(|endpoint| {
         let latency = scores
@@ -1630,6 +2231,44 @@ fn keep_current_endpoint(current: Duration, best: Duration) -> bool {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+    #[test]
+    fn one_recovering_flow_does_not_disconnect_healthy_flows() {
+        let pool = CarrierPool::new(CancellationToken::new());
+        let (status, current) = watch::channel(ClientStatus::default());
+        let healthy = FlowActivity::new(&pool, &status);
+        let mut recovering = FlowActivity::new(&pool, &status);
+        recovering.recovery(true);
+        assert_eq!(current.borrow().state, "connected");
+        drop(healthy);
+        assert_eq!(current.borrow().state, "reconnecting");
+        recovering.recovery(false);
+        assert_eq!(current.borrow().state, "connected");
+        recovering.recovery(true);
+        drop(recovering);
+        assert_eq!(current.borrow().state, "ready");
+        assert_eq!(pool.activity.lock().unwrap().recovering, 0);
+        assert_eq!(pool.activity.lock().unwrap().recovery_attempts, 2);
+    }
+
+    #[test]
+    fn local_download_backpressure_preserves_upload_ack_allowance() {
+        let mut progress = UploadProgress::new();
+        let deadline = progress.deadline;
+        let blocked = deadline - Duration::from_secs(14);
+        progress.local_backpressure(true, blocked);
+        progress.local_backpressure(true, blocked + Duration::from_secs(5));
+        // A browser pausing consumption for 20 seconds cannot drain queued
+        // ACKs. It must still have its remaining 14-second progress budget.
+        let released = blocked + Duration::from_secs(20);
+        progress.local_backpressure(false, released);
+        assert_eq!(progress.deadline, deadline + Duration::from_secs(20));
+        assert_eq!(progress.deadline - released, Duration::from_secs(14));
+        progress.local_backpressure(false, released + Duration::from_secs(1));
+        assert_eq!(progress.deadline, deadline + Duration::from_secs(20));
+        progress.progress();
+        assert!(progress.paused.is_none());
+    }
+
     #[test]
     fn warm_polling_cannot_pin_client_after_streaming_recovers() {
         use crate::Transport::*;
@@ -1816,6 +2455,1131 @@ mod long_lived_stream_tests {
     }
 
     #[tokio::test]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    async fn paused_local_download_does_not_recover_a_healthy_upload() -> Result<()> {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 8,
+                max_flows: 8,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "paused local reader".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![Endpoint {
+                id: "healthy".into(),
+                url: format!("ws://{address}/transport/v1/ws"),
+                transport: Transport::Websocket,
+                certificate_der: None,
+                ingress_token: None,
+            }],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = Arc::new(CarrierPool::new(CancellationToken::new()));
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let target_address = target.local_addr()?;
+        let echo = tokio::spawn(async move {
+            let (socket, _) = target.accept().await.unwrap();
+            socket2::SockRef::from(&socket)
+                .set_send_buffer_size(16 * 1024)
+                .unwrap();
+            socket2::SockRef::from(&socket)
+                .set_recv_buffer_size(16 * 1024)
+                .unwrap();
+            let (mut r, mut w) = socket.into_split();
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_address = proxy.local_addr()?;
+        let (_profiles, rx) = watch::channel(Arc::new(profile));
+        let (status, current) = watch::channel(ClientStatus::default());
+        let serving_pool = pool.clone();
+        let flow = tokio::spawn(async move {
+            let (socket, _) = proxy.accept().await?;
+            socket2::SockRef::from(&socket).set_send_buffer_size(16 * 1024)?;
+            serve_socks(
+                socket,
+                rx,
+                status,
+                Arc::new(RoutingRules::default()),
+                serving_pool,
+                Arc::new(Semaphore::new(8 * 1024 * 1024 / CHUNK)),
+                None,
+            )
+            .await
+        });
+        let client = socks_connect(proxy_address, target_address).await?;
+        socket2::SockRef::from(&client).set_recv_buffer_size(32 * 1024)?;
+        let payload = vec![0x51u8; 8 * 1024 * 1024];
+        let (mut reader, mut writer) = client.into_split();
+        let sent = payload.clone();
+        let upload = tokio::spawn(async move { writer.write_all(&sent).await });
+        // Fill the local receive window and keep it paused past the ACK
+        // watchdog, but below the separate 30-second local-consumer deadline.
+        tokio::time::sleep(Duration::from_secs(18)).await;
+        assert!(
+            !flow.is_finished(),
+            "a paced local reader must not close the flow"
+        );
+        assert_eq!(current.borrow().state, "connected");
+        assert_eq!(pool.activity.lock().unwrap().recovering, 0);
+        assert_eq!(pool.activity.lock().unwrap().recovery_attempts, 0);
+        let mut received = vec![0; payload.len()];
+        timeout(Duration::from_secs(20), reader.read_exact(&mut received)).await??;
+        upload.await??;
+        assert_eq!(received, payload);
+        assert_eq!(pool.activity.lock().unwrap().recovery_attempts, 0);
+        pool.cancel.cancel();
+        server.shutdown();
+        flow.abort();
+        echo.abort();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_connections_wait_for_transient_carrier_backoff() -> Result<()> {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 8,
+                max_flows: 8,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let endpoint = Endpoint {
+            id: "recovering".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "radio recovery".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![endpoint.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = CarrierPool::new(CancellationToken::new());
+        pool.peers.lock().await.insert(
+            serde_json::to_string(&endpoint)?,
+            Arc::new(tokio::sync::Mutex::new(Some(PoolEntry {
+                peer: None,
+                failed: true,
+                retry_after: Instant::now() + Duration::from_secs(1),
+            }))),
+        );
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let begin = Instant::now();
+        let opened = timeout(
+            Duration::from_secs(3),
+            open_session(&profile, "127.0.0.1", target.local_addr()?.port(), &pool),
+        )
+        .await??;
+        assert_eq!(opened.3, endpoint.id);
+        assert!(begin.elapsed() >= Duration::from_millis(800));
+        assert_eq!(server.capacity_snapshot().await.admitted_flows, 1);
+        pool.cancel.cancel();
+        server.shutdown();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_open_rejection_is_not_retried_during_recovery_grace() -> Result<()> {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        // A closed local TCP port is not a deterministic 1s fixture: Winsock
+        // may spend ~2s before reporting connection refusal. Reject the lease
+        // immediately at the authenticated peer and count actual Open attempts.
+        struct RejectAccess {
+            public_key: String,
+            attempts: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl AccessControl for RejectAccess {
+            async fn authenticate(&self, _token: &str) -> Result<DeviceIdentity> {
+                Ok(DeviceIdentity {
+                    id: "rejection-test-device".into(),
+                    public_key: self.public_key.clone(),
+                })
+            }
+            async fn lease(&self, _device: &str, _id: &str) -> Result<()> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                bail!("synthetic peer rejected open")
+            }
+            async fn charge(&self, _device: &str, _bytes: usize) -> Result<()> {
+                Ok(())
+            }
+            async fn release(&self, _id: &str) {}
+        }
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 8,
+                max_flows: 8,
+            },
+            Arc::new(RejectAccess {
+                public_key: device_public,
+                attempts: attempts.clone(),
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let endpoint = Endpoint {
+            id: "recovering".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "radio recovery".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![endpoint.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = CarrierPool::new(CancellationToken::new());
+        let port = 443;
+        let opened = timeout(
+            Duration::from_secs(1),
+            open_session(&profile, "127.0.0.1", port, &pool),
+        )
+        .await?;
+        assert!(opened.is_err(), "refused destination unexpectedly opened");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "remote rejection must not be retried"
+        );
+        assert_eq!(server.capacity_snapshot().await.admitted_flows, 0);
+        pool.cancel.cancel();
+        server.shutdown();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_health_reply_preserves_a_progressing_carrier() -> Result<()> {
+        let parent = CancellationToken::new();
+        let (link, mut outgoing, incoming, _) = Link::channels();
+        let (relay, server_io) = tokio::io::duplex(CHUNK * 8);
+        let (mut reader, mut writer) = tokio::io::split(relay);
+        let upload = tokio::spawn(async move {
+            while let Some(bytes) = outgoing.recv().await {
+                writer.write_all(&bytes).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let download = tokio::spawn(async move {
+            let mut bytes = vec![0; CHUNK];
+            loop {
+                let n = reader.read(&mut bytes).await?;
+                if n == 0 {
+                    break;
+                }
+                incoming
+                    .send(Ok(bytes[..n].to_vec()))
+                    .await
+                    .map_err(|_| anyhow!("test peer closed"))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let stopped = parent.clone();
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await?;
+            while let Some(request) = connection.accept().await {
+                let (request, response) = request?;
+                let mut stream = crate::multiplex::accept(request, response, &stopped)?;
+                tokio::spawn(async move {
+                    while let Ok(bytes) = stream.recv().await {
+                        if matches!(Frame::decode(&bytes), Ok(Frame::Probe)) {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            break;
+                        }
+                        if stream.send(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let peer = crate::multiplex::Client::start(link, Cipher::multiplexed(), &parent).await?;
+        let mut stream = peer.open().await?;
+        let echo = tokio::spawn(async move {
+            for i in 0..15u8 {
+                stream.send(vec![i; 32]).await?;
+                ensure!(
+                    stream.recv().await? == vec![i; 32],
+                    "progressing stream corrupted"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        probe_carrier(peer.clone()).await?;
+        assert!(!peer.is_closed());
+        echo.await??;
+        parent.cancel();
+        upload.abort();
+        download.abort();
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quiet_destination_does_not_trigger_first_response_recovery() -> Result<()> {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 16,
+                max_flows: 16,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let fault = start_fault_proxy(address).await?;
+        let slow = Endpoint {
+            id: "stalled-upload".into(),
+            url: format!("ws://{}/transport/v1/ws", fault.address),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let good = Endpoint {
+            id: "upload-recovery".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            ..slow.clone()
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "upload progress".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![slow.clone(), good.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = Arc::new(CarrierPool::new(CancellationToken::new()));
+        drop(pool.session_at(&profile, &slow, 0).await?);
+        drop(pool.session_at(&profile, &good, 0).await?);
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let target_address = target.local_addr()?;
+        let echo = tokio::spawn(async move {
+            let (socket, _) = target.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let (mut r, mut w) = socket.into_split();
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_address = proxy.local_addr()?;
+        let (_profiles, rx) = watch::channel(Arc::new(profile));
+        let (status, status_rx) = watch::channel(ClientStatus::default());
+        let serving_pool = pool.clone();
+        let flow = tokio::spawn(async move {
+            let (socket, _) = proxy.accept().await?;
+            serve_socks(
+                socket,
+                rx,
+                status,
+                Arc::new(RoutingRules::default()),
+                serving_pool,
+                Arc::new(Semaphore::new(8 * 1024 * 1024 / CHUNK)),
+                None,
+            )
+            .await
+        });
+        let mut client = socks_connect(proxy_address, target_address).await?;
+        assert_eq!(
+            status_rx.borrow().endpoint.as_deref(),
+            Some(slow.id.as_str())
+        );
+
+        let payload = vec![0x73u8; 128 * 1024];
+        client.write_all(&payload).await?;
+        let mut reply = vec![0; payload.len()];
+        timeout(Duration::from_secs(8), client.read_exact(&mut reply))
+            .await
+            .map_err(|_| {
+                anyhow!("unacknowledged upload stayed on a silent but TCP-open carrier")
+            })??;
+        assert_eq!(reply, payload);
+        assert_eq!(
+            status_rx.borrow().endpoint.as_deref(),
+            Some(slow.id.as_str())
+        );
+        assert_eq!(pool.activity.lock().unwrap().recovery_attempts, 0);
+        pool.cancel.cancel();
+        server.shutdown();
+        flow.abort();
+        echo.abort();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_response_on_a_silent_carrier_recovers_before_tls_timeout() -> Result<()> {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 16,
+                max_flows: 16,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let fault = start_fault_proxy(address).await?;
+        let slow = Endpoint {
+            id: "stalled-upload".into(),
+            url: format!("ws://{}/transport/v1/ws", fault.address),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let good = Endpoint {
+            id: "upload-recovery".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            ..slow.clone()
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "upload progress".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![slow.clone(), good.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = Arc::new(CarrierPool::new(CancellationToken::new()));
+        drop(pool.session_at(&profile, &slow, 0).await?);
+        drop(pool.session_at(&profile, &good, 0).await?);
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let target_address = target.local_addr()?;
+        let echo = tokio::spawn(async move {
+            let (socket, _) = target.accept().await.unwrap();
+            let (mut r, mut w) = socket.into_split();
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_address = proxy.local_addr()?;
+        let (_profiles, rx) = watch::channel(Arc::new(profile));
+        let (status, status_rx) = watch::channel(ClientStatus::default());
+        let serving_pool = pool.clone();
+        let flow = tokio::spawn(async move {
+            let (socket, _) = proxy.accept().await?;
+            serve_socks(
+                socket,
+                rx,
+                status,
+                Arc::new(RoutingRules::default()),
+                serving_pool,
+                Arc::new(Semaphore::new(8 * 1024 * 1024 / CHUNK)),
+                None,
+            )
+            .await
+        });
+        let mut client = socks_connect(proxy_address, target_address).await?;
+        assert_eq!(
+            status_rx.borrow().endpoint.as_deref(),
+            Some(slow.id.as_str())
+        );
+        fault.pause.send(true)?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let payload = vec![0x73u8; 128 * 1024];
+        client.write_all(&payload).await?;
+        let mut reply = vec![0; payload.len()];
+        timeout(Duration::from_secs(8), client.read_exact(&mut reply))
+            .await
+            .map_err(|_| {
+                anyhow!("unacknowledged upload stayed on a silent but TCP-open carrier")
+            })??;
+        assert_eq!(reply, payload);
+        assert_eq!(
+            status_rx.borrow().endpoint.as_deref(),
+            Some(good.id.as_str())
+        );
+        pool.cancel.cancel();
+        server.shutdown();
+        flow.abort();
+        echo.abort();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_without_ack_progress_resumes_on_another_still_authorized_carrier() -> Result<()>
+    {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 16,
+                max_flows: 16,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let fault = start_fault_proxy(address).await?;
+        let slow = Endpoint {
+            id: "stalled-upload".into(),
+            url: format!("ws://{}/transport/v1/ws", fault.address),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let good = Endpoint {
+            id: "upload-recovery".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            ..slow.clone()
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "upload progress".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![slow.clone(), good.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = Arc::new(CarrierPool::new(CancellationToken::new()));
+        drop(pool.session_at(&profile, &slow, 0).await?);
+        drop(pool.session_at(&profile, &good, 0).await?);
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let target_address = target.local_addr()?;
+        let echo = tokio::spawn(async move {
+            let (socket, _) = target.accept().await.unwrap();
+            let (mut r, mut w) = socket.into_split();
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_address = proxy.local_addr()?;
+        let (_profiles, rx) = watch::channel(Arc::new(profile));
+        let (status, status_rx) = watch::channel(ClientStatus::default());
+        let serving_pool = pool.clone();
+        let flow = tokio::spawn(async move {
+            let (socket, _) = proxy.accept().await?;
+            serve_socks(
+                socket,
+                rx,
+                status,
+                Arc::new(RoutingRules::default()),
+                serving_pool,
+                Arc::new(Semaphore::new(8 * 1024 * 1024 / CHUNK)),
+                None,
+            )
+            .await
+        });
+        let mut client = socks_connect(proxy_address, target_address).await?;
+        client.write_all(b"before").await?;
+        let mut before = [0u8; 6];
+        client.read_exact(&mut before).await?;
+        assert_eq!(&before, b"before");
+        assert_eq!(
+            status_rx.borrow().endpoint.as_deref(),
+            Some(slow.id.as_str())
+        );
+        fault.pause.send(true)?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let payload = vec![0x73u8; 128 * 1024];
+        client.write_all(&payload).await?;
+        let mut reply = vec![0; payload.len()];
+        timeout(Duration::from_secs(8), client.read_exact(&mut reply))
+            .await
+            .map_err(|_| {
+                anyhow!("unacknowledged upload stayed on a silent but TCP-open carrier")
+            })??;
+        assert_eq!(reply, payload);
+        assert_eq!(
+            status_rx.borrow().endpoint.as_deref(),
+            Some(good.id.as_str())
+        );
+        // Cross the replay and carrier windows on the resumed SSH-like duplex stream.
+        let payload = vec![0x39u8; 8 * 1024 * 1024];
+        let mut reply = vec![0; payload.len()];
+        let (mut reader, mut writer) = client.into_split();
+        timeout(Duration::from_secs(15), async {
+            tokio::try_join!(writer.write_all(&payload), reader.read_exact(&mut reply))?;
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        assert_eq!(reply, payload);
+        pool.cancel.cancel();
+        server.shutdown();
+        flow.abort();
+        echo.abort();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_carrier_must_not_hide_unfinished_discovery() -> Result<()> {
+        use crate::{Server, ServerConfig, Transport};
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 16,
+                max_flows: 16,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { axum::serve(ingress, router).await });
+        let blackhole = TcpListener::bind("127.0.0.1:0").await?;
+        let blocked_address = blackhole.local_addr()?;
+        let blocked = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = blackhole.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let delayed = TcpListener::bind("127.0.0.1:0").await?;
+        let delayed_address = delayed.local_addr()?;
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = connects.clone();
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = delayed.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    if let Ok(mut upstream) = TcpStream::connect(address).await {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
+                    }
+                });
+            }
+        });
+        let good = Endpoint {
+            id: "late-good".into(),
+            url: format!("ws://{delayed_address}/transport/v1/ws"),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let mut endpoints: Vec<_> = (0..4)
+            .map(|i| Endpoint {
+                id: format!("blocked-{i}"),
+                url: format!("ws://{blocked_address}/transport/v1/ws"),
+                ..good.clone()
+            })
+            .collect();
+        endpoints.push(good.clone());
+        endpoints.insert(
+            0,
+            Endpoint {
+                id: "warm-first".into(),
+                url: format!("ws://{address}/transport/v1/ws"),
+                ..good.clone()
+            },
+        );
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "cold sweep".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints,
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = CarrierPool::new(CancellationToken::new());
+        let first = timeout(
+            Duration::from_secs(1),
+            measure_candidates_latency(&profile, &pool),
+        )
+        .await;
+        let _ = first;
+        assert!(
+            !pool.cold_seen.lock().await.contains(&good.id),
+            "later route must remain pending when it did not finish"
+        );
+        let (next, _) = timeout(
+            Duration::from_secs(12),
+            measure_candidates_latency(&profile, &pool),
+        )
+        .await?;
+        assert!(
+            pool.existing(&good).await.is_some(),
+            "request-saving warm reuse hid an untested alternative"
+        );
+        let before = connects.load(std::sync::atomic::Ordering::Relaxed);
+        let (reused, _) = timeout(
+            Duration::from_secs(2),
+            measure_candidates_latency(&next, &pool),
+        )
+        .await?;
+        assert_eq!(reused.endpoints[0].id, next.endpoints[0].id);
+        assert_eq!(
+            connects.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "completed sweep opened another carrier"
+        );
+        pool.cancel.cancel();
+        server.shutdown();
+        serving.abort();
+        proxy.abort();
+        blocked.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_cold_candidates_are_covered_in_the_next_round() -> Result<()> {
+        use crate::{Server, ServerConfig, Transport};
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 16,
+                max_flows: 16,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { axum::serve(ingress, router).await });
+        let blackhole = TcpListener::bind("127.0.0.1:0").await?;
+        let blocked_address = blackhole.local_addr()?;
+        let blocked = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = blackhole.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let delayed = TcpListener::bind("127.0.0.1:0").await?;
+        let delayed_address = delayed.local_addr()?;
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = connects.clone();
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = delayed.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    if let Ok(mut upstream) = TcpStream::connect(address).await {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
+                    }
+                });
+            }
+        });
+        let good = Endpoint {
+            id: "late-good".into(),
+            url: format!("ws://{delayed_address}/transport/v1/ws"),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let mut endpoints: Vec<_> = (0..4)
+            .map(|i| Endpoint {
+                id: format!("blocked-{i}"),
+                url: format!("ws://{blocked_address}/transport/v1/ws"),
+                ..good.clone()
+            })
+            .collect();
+        endpoints.push(good.clone());
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "cold sweep".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints,
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = CarrierPool::new(CancellationToken::new());
+        let first = timeout(
+            Duration::from_secs(1),
+            measure_candidates_latency(&profile, &pool),
+        )
+        .await;
+        assert!(first.is_err(), "interrupt an in-flight discovery sweep");
+        assert!(
+            !pool.cold_seen.lock().await.contains(&good.id),
+            "cancelled attempt was marked complete"
+        );
+        let (next, _) = timeout(
+            Duration::from_secs(12),
+            measure_candidates_latency(&profile, &pool),
+        )
+        .await?;
+        assert_eq!(
+            next.endpoints[0].id, good.id,
+            "late endpoint remained starved behind first batch"
+        );
+        let (next, _) = timeout(
+            Duration::from_secs(12),
+            measure_candidates_latency(&next, &pool),
+        )
+        .await?;
+        let before = connects.load(std::sync::atomic::Ordering::Relaxed);
+        let (reused, _) = timeout(
+            Duration::from_secs(2),
+            measure_candidates_latency(&next, &pool),
+        )
+        .await?;
+        assert_eq!(reused.endpoints[0].id, good.id);
+        assert_eq!(
+            connects.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "completed sweep opened another carrier"
+        );
+        pool.cancel.cancel();
+        server.shutdown();
+        serving.abort();
+        proxy.abort();
+        blocked.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn performance_probe_switches_new_flows_without_closing_existing_streams() -> Result<()> {
+        use crate::{Server, ServerConfig, Transport};
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 16,
+                max_flows: 16,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { axum::serve(ingress, router).await });
+        let limiter = TcpListener::bind("127.0.0.1:0").await?;
+        let limited = limiter.local_addr()?;
+        let proxy = tokio::spawn(async move {
+            while let Ok((client, _)) = limiter.accept().await {
+                let upstream = TcpStream::connect(address).await.unwrap();
+                tokio::spawn(async move {
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut sr, mut sw) = upstream.into_split();
+                    let upload = tokio::io::copy(&mut cr, &mut sw);
+                    let download = async {
+                        let mut data = vec![0u8; CHUNK];
+                        loop {
+                            let n = sr.read(&mut data).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            if n >= 4096 {
+                                tokio::time::sleep(Duration::from_millis(45)).await;
+                            }
+                            cw.write_all(&data[..n]).await?;
+                        }
+                        Ok::<_, std::io::Error>(())
+                    };
+                    tokio::select! { _ = upload => {}, _ = download => {} }
+                });
+            }
+        });
+        let slow = Endpoint {
+            id: "slow-bulk".into(),
+            url: format!("ws://{limited}/transport/v1/ws"),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let fast = Endpoint {
+            id: "fast-bulk".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            ..slow.clone()
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "adaptive integration".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![slow.clone(), fast.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = CarrierPool::new(CancellationToken::new());
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let target_address = target.local_addr()?;
+        let echo = tokio::spawn(async move {
+            let (mut socket, _) = target.accept().await.unwrap();
+            let mut bytes = [0u8; 64];
+            while let Ok(n) = socket.read(&mut bytes).await {
+                if n == 0 {
+                    break;
+                }
+                socket.write_all(&bytes[..n]).await.unwrap();
+            }
+        });
+        let mut pinned = profile.clone();
+        pinned.manual_endpoint = Some(slow.id.clone());
+        let (mut existing, _, _, _) =
+            open_session(&pinned, "127.0.0.1", target_address.port(), &pool).await?;
+        drop(pool.session_at(&profile, &fast, 0).await?);
+        let measured = timeout(Duration::from_secs(8), measure_candidates(&profile, &pool)).await?;
+        assert_eq!(
+            measured.endpoints[0].id, fast.id,
+            "throughput comparison must replace slow bulk ingress"
+        );
+        existing
+            .send(&Frame::Data {
+                offset: 0,
+                bytes: b"still alive".to_vec(),
+            })
+            .await?;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if let Frame::Data { bytes, .. } = existing.recv().await? {
+                    ensure!(bytes == b"still alive", "existing stream corrupted");
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let manual = measure_candidates(&pinned, &pool).await;
+        assert_eq!(manual.manual_endpoint.as_deref(), Some(slow.id.as_str()));
+        assert_eq!(manual.selected_endpoints()[0].id, slow.id);
+        // Probe traffic itself never opens destinations or reserves retained flow leases.
+        assert_eq!(server.capacity_snapshot().await.admitted_flows, 1);
+        pool.cancel.cancel();
+        server.shutdown();
+        serving.abort();
+        proxy.abort();
+        echo.abort();
+        Ok(())
+    }
+    #[tokio::test]
+    async fn responsive_carrier_preserves_a_slow_destination_open() -> Result<()> {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 8,
+                max_flows: 8,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let endpoint = Endpoint {
+            id: "responsive".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "slow destination".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![endpoint.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = CarrierPool::new(CancellationToken::new());
+        let warm = pool.session(&profile, &endpoint).await?;
+        let (link, _outgoing, incoming, _cancel) = Link::channels();
+        let mut delayed = Session {
+            link,
+            cipher: Cipher::multiplexed(),
+            peer: warm.peer.clone(),
+            receive_deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        };
+        let delivery = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            incoming
+                .send(Ok(Cipher::multiplexed().encrypt(
+                    &Frame::Opened {
+                        id: "single-flow".into(),
+                        secret: "local-test-secret".into(),
+                    }
+                    .encode()?,
+                )?))
+                .await
+                .map_err(|_| anyhow!("reply receiver gone"))
+        });
+        assert!(
+            matches!(timeout(Duration::from_secs(5), delayed.recv_open_reply(true)).await??,
+            Frame::Opened { id, .. } if id == "single-flow")
+        );
+        delivery.await??;
+        assert_eq!(
+            server.capacity_snapshot().await.admitted_flows,
+            0,
+            "carrier health must not open a destination or reserve a retained flow"
+        );
+        pool.cancel.cancel();
+        server.shutdown();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_silent_warm_carriers_do_not_exhaust_application_connect_timeout() -> Result<()> {
+        let (private, public) = crate::crypto::keypair()?;
+        let (device_private, device_public) = crate::crypto::keypair()?;
+        let server = Server::new(
+            ServerConfig {
+                private_key: hex::decode(private)?,
+                allow_private_targets: true,
+                max_carriers: 16,
+                max_flows: 16,
+            },
+            Arc::new(TestAccess {
+                public_key: device_public,
+            }),
+        )?;
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let address = ingress.local_addr()?;
+        let router = server.router();
+        let serving = tokio::spawn(async move { serve(ingress, router).await });
+        let fault = start_fault_proxy(address).await?;
+        let fault2 = start_fault_proxy(address).await?;
+        let good = Endpoint {
+            id: "healthy".into(),
+            url: format!("ws://{address}/transport/v1/ws"),
+            transport: Transport::Websocket,
+            certificate_der: None,
+            ingress_token: None,
+        };
+        let slow = Endpoint {
+            id: "silent".into(),
+            url: format!("ws://{}/transport/v1/ws", fault.address),
+            ..good.clone()
+        };
+        let slow2 = Endpoint {
+            id: "silent-2".into(),
+            url: format!("ws://{}/transport/v1/ws", fault2.address),
+            ..good.clone()
+        };
+        let profile = Profile {
+            secret: false,
+            version: 1,
+            name: "silent warm ingress".into(),
+            server_public_key: public,
+            device_private_key: device_private,
+            tunnel_token: "local-test-token-012345678901234567890123".into(),
+            endpoints: vec![slow.clone(), slow2.clone(), good.clone()],
+            manual_endpoint: None,
+            policy: None,
+        };
+        let pool = CarrierPool::new(CancellationToken::new());
+        drop(pool.session(&profile, &slow).await?);
+        drop(pool.session(&profile, &slow2).await?);
+        drop(pool.session(&profile, &good).await?);
+        fault.pause.send(true)?;
+        fault2.pause.send(true)?;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let target = TcpListener::bind("127.0.0.1:0").await?;
+        let opened = timeout(
+            Duration::from_secs(8),
+            open_session(&profile, "127.0.0.1", target.local_addr()?.port(), &pool),
+        )
+        .await;
+        let result = opened.map_err(|_| {
+            anyhow!("Auto waited on a silent carrier instead of using its warm alternative")
+        })??;
+        assert_eq!(result.3, good.id);
+        pool.cancel.cancel();
+        server.shutdown();
+        serving.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn silent_warm_carrier_falls_back_before_application_connect_timeout() -> Result<()> {
         let (private, public) = crate::crypto::keypair()?;
         let (device_private, device_public) = crate::crypto::keypair()?;
@@ -1922,6 +3686,19 @@ mod long_lived_stream_tests {
             *until = Instant::now();
         }
         assert!(!pool.stalled(&slow).await);
+        assert_eq!(
+            pool.preferred_endpoints(&profile).await[0].id,
+            good.id,
+            "setup cooldown expiry must not erase the independent performance cooldown"
+        );
+        pool.performance.lock().unwrap().record(
+            &slow.id,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            crate::adaptive::PROBE_BYTES,
+            false,
+            Instant::now(),
+        );
         assert_eq!(pool.preferred_endpoints(&profile).await[0].id, slow.id);
         pool.cancel.cancel();
         serving.abort();

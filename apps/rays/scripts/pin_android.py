@@ -53,5 +53,4 @@ text = manifest.read_text()
 if 'android:roundIcon=' not in text:
     text = text.replace('android:icon="@mipmap/ic_launcher"', 'android:icon="@mipmap/ic_launcher"\n        android:roundIcon="@mipmap/ic_launcher_round"')
 text = re.sub(r'\s+android:screenOrientation="[^"]*"', '', text)
-text = text.replace('android:name=".MainActivity"', 'android:name=".MainActivity"\n            android:screenOrientation="portrait"')
 manifest.write_text(text)

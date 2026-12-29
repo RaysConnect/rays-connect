@@ -19,4 +19,5 @@ import '@fontsource/vazirmatn/arabic-600.css';
 import '@fontsource/vazirmatn/latin-700.css';
 import '@fontsource/vazirmatn/arabic-700.css';
 import './ui/styles.css';
+import './ui/interface.css';
 createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>);

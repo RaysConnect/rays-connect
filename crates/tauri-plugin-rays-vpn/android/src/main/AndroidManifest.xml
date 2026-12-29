@@ -25,8 +25,16 @@
             android:icon="@drawable/rays_notification" android:exported="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
-            <meta-data android:name="android.service.quicksettings.ACTIVE_TILE" android:value="true" />
+            <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="true" />
         </service>
+        <activity android:name="com.rays.connect.vpn.TilePreferencesActivity" android:exported="true"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
         <activity android:name="com.rays.connect.vpn.VpnConsentActivity" android:exported="false"
             android:excludeFromRecents="true" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <provider android:name="com.rays.connect.vpn.ConnectionProvider"

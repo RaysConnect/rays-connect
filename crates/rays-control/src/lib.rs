@@ -1,6 +1,7 @@
 //! Small, self-contained control plane. All state-changing quota and lease operations
-//! are serialized in SQLite transactions; traffic destinations are never accepted.
+//! are serialized in SQLite transactions; observed traffic destinations are never stored.
 pub mod cloudflare;
+pub mod warp_routing;
 pub mod worker_accounts;
 
 use argon2::{
@@ -79,6 +80,7 @@ pub enum ControlError {
 pub struct ControlStore {
     db: Arc<Mutex<Connection>>,
     access_revision: Arc<AtomicU64>,
+    warp: Arc<warp_routing::WarpState>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceAccessSnapshot {
@@ -296,9 +298,11 @@ impl ControlStore {
             CREATE TRIGGER IF NOT EXISTS allowances_count_unsettled_update AFTER UPDATE OF actual_bytes ON allowances WHEN OLD.actual_bytes IS NOT NULL AND NEW.actual_bytes IS NULL BEGIN UPDATE settled_allowance_count SET row_count=row_count-1 WHERE id=1; END;
             CREATE TRIGGER IF NOT EXISTS allowances_count_settled_delete AFTER DELETE ON allowances WHEN OLD.actual_bytes IS NOT NULL BEGIN UPDATE settled_allowance_count SET row_count=row_count-1 WHERE id=1; END;
             COMMIT;")?;
+        let warp = warp_routing::initialize(&c)?;
         Ok(Self {
             db: Arc::new(Mutex::new(c)),
             access_revision: Arc::new(AtomicU64::new(1)),
+            warp,
         })
     }
     pub fn create_user(
@@ -1435,6 +1439,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/usage", get(report))
         .route("/api/v1/stats", get(stats))
+        .route(
+            "/api/v1/routing/warp",
+            get(warp_routing::get_config).put(warp_routing::put_config),
+        )
         .route("/api/v1/audit", get(audit_events))
         .route("/api/v1/allowances", get(pending_allowance_report))
         .route(
@@ -1451,6 +1459,10 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/cloudflare/accounts/{id}",
             axum::routing::delete(worker_accounts_remove),
+        )
+        .route(
+            "/api/v1/cloudflare/accounts/{id}/enabled",
+            axum::routing::put(worker_accounts_set_enabled),
         )
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(Arc::new(state))
@@ -1497,6 +1509,22 @@ async fn worker_accounts_upsert(
     Json(input): Json<worker_accounts::WorkerAccountInput>,
 ) -> axum::response::Response {
     worker_accounts_dispatch(s, h, worker_accounts::WorkerAccountOperation::Upsert(input)).await
+}
+async fn worker_accounts_set_enabled(
+    State(s): State<Arc<ApiState>>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(input): Json<worker_accounts::WorkerAccountEnabledInput>,
+) -> axum::response::Response {
+    worker_accounts_dispatch(
+        s,
+        h,
+        worker_accounts::WorkerAccountOperation::SetEnabled {
+            id,
+            enabled: input.enabled,
+        },
+    )
+    .await
 }
 async fn worker_accounts_remove(
     State(s): State<Arc<ApiState>>,
@@ -2835,6 +2863,74 @@ mod tests {
         assert!(s.authenticate_tunnel("secret-t1").is_err());
     }
     #[tokio::test]
+    async fn warp_routing_api_requires_admin_and_rejects_stale_or_invalid_updates() {
+        let store = ControlStore::open_in_memory().unwrap();
+        let token = "warp-admin-test-session";
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions(token_hash,expires_at) VALUES(?,?)",
+                params![hash_token(token), now() + 60],
+            )
+            .unwrap();
+        let app = router(ApiState::new(store.clone(), "warp-admin-test-password").unwrap());
+        let valid = r#"{"revision":0,"enabled":true,"rules":["flow.google.com"]}"#;
+        for method in ["GET", "PUT"] {
+            assert_eq!(
+                request(
+                    app.clone(),
+                    req(method, "/api/v1/routing/warp", valid, None)
+                )
+                .await
+                .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            request(
+                app.clone(),
+                req(
+                    "PUT",
+                    "/api/v1/routing/warp",
+                    r#"{"revision":0,"enabled":true,"rules":["https://flow.google.com"]}"#,
+                    Some(token)
+                )
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!store.warp_blocks_udp());
+        assert_eq!(
+            request(
+                app.clone(),
+                req("PUT", "/api/v1/routing/warp", valid, Some(token))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(
+                app.clone(),
+                req("PUT", "/api/v1/routing/warp", valid, Some(token))
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        let response = request(app, req("GET", "/api/v1/routing/warp", "", Some(token))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["config"]["rules"][0], "flow.google.com");
+        assert_eq!(body["config"]["revision"], 1);
+        assert!(body["proxy_ready"].is_boolean());
+    }
+    #[tokio::test]
     async fn worker_account_api_is_authenticated_bounded_and_write_only() {
         use crate::worker_accounts::*;
         let store = ControlStore::open_in_memory().unwrap();
@@ -2853,6 +2949,11 @@ mod tests {
         for (method, path, body) in [
             ("GET", "/api/v1/cloudflare/accounts", ""),
             ("DELETE", "/api/v1/cloudflare/accounts/abc", ""),
+            (
+                "PUT",
+                "/api/v1/cloudflare/accounts/abc/enabled",
+                r#"{"enabled":false}"#,
+            ),
             (
                 "POST",
                 "/api/v1/cloudflare/accounts",
@@ -2888,11 +2989,47 @@ mod tests {
                 max_accounts: 7,
                 server_time: 86400,
             }));
+            let command = receiver.recv().await.unwrap();
+            let WorkerAccountOperation::SetEnabled { id, enabled } = command.operation else {
+                panic!("wrong operation")
+            };
+            assert_eq!(id, "abc");
+            assert!(!enabled);
+            let _ = command.reply.send(Ok(WorkerAccountsStatus {
+                accounts: vec![],
+                max_accounts: 7,
+                server_time: 86400,
+            }));
         });
         let response=request(app.clone(),req("POST","/api/v1/cloudflare/accounts",r#"{"account_id":"abc","label":"test","api_token":"private-test-token","daily_limit":100000}"#,Some(token))).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert!(!String::from_utf8_lossy(&bytes).contains("private-test-token"));
+        let response = request(
+            app.clone(),
+            req(
+                "PUT",
+                "/api/v1/cloudflare/accounts/abc/enabled",
+                r#"{"enabled":false}"#,
+                Some(token),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            request(
+                app.clone(),
+                req(
+                    "PUT",
+                    "/api/v1/cloudflare/accounts/abc/enabled",
+                    r#"{}"#,
+                    Some(token)
+                )
+            )
+            .await
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         actor.await.unwrap();
         assert_eq!(
             request(

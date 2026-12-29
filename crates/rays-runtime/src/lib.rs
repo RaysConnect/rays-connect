@@ -208,6 +208,12 @@ impl Access {
 }
 #[async_trait]
 impl AccessControl for Access {
+    async fn tcp_egress(&self, host: &str, addresses: &[SocketAddr]) -> Result<Option<SocketAddr>> {
+        Ok(self.store.warp_proxy_for(host, addresses))
+    }
+    async fn datagrams_allowed(&self) -> Result<bool> {
+        Ok(!self.store.warp_blocks_udp())
+    }
     async fn authenticate(&self, token: &str) -> Result<DeviceIdentity> {
         let token = token.to_owned();
         self.blocking(move |store| {

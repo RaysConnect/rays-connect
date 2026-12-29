@@ -88,7 +88,16 @@ fn main() {
         let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
         let helper = root.join("../../../crates/rays-macos-vpn");
         println!("cargo:rerun-if-changed={}/src", helper.display());
+        println!("cargo:rerun-if-changed={}/Cargo.toml", helper.display());
         println!("cargo:rerun-if-changed={}/Cargo.lock", helper.display());
+        for dependency in ["ipstack", "tun2proxy"] {
+            println!(
+                "cargo:rerun-if-changed={}",
+                root.join("../../../crates/rays-android-vpn/vendor")
+                    .join(dependency)
+                    .display()
+            );
+        }
         let status =
             std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
                 .args(["build", "--release", "--locked", "--manifest-path"])

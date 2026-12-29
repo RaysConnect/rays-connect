@@ -1,5 +1,5 @@
 export type WorkerAccount = {
-  account_id: string; label: string; primary: boolean; origin: string | null;
+  account_id: string; label: string; primary: boolean; enabled?: boolean; origin: string | null;
   state: string; checked_at: number | null; retry_at: number | null;
   used_today: number | null; remaining_today: number | null; daily_limit: number | null;
   usage_state: string; usage_updated_at: number | null; usage_day: number; resets_at: number;

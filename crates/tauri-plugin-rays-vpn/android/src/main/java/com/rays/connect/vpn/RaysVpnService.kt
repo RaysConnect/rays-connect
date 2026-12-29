@@ -13,71 +13,6 @@ import org.json.JSONObject
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
-
-internal object VpnServiceState {
-    const val STOPPED = "stopped"
-    const val STARTING = "starting"
-    const val RUNNING = "running"
-    const val STOPPING = "stopping"
-    const val FAILED = "failed"
-
-    private val nextGeneration = AtomicLong(1)
-    @Volatile var generation: Long = 0
-        private set
-    @Volatile var state: String = STOPPED
-        private set
-    @Volatile var error: String? = null
-        private set
-    private var teardownComplete = true
-
-    @Synchronized fun begin(): Long? {
-        if (state == STARTING || state == RUNNING || state == STOPPING) return null
-        if (state == FAILED && !teardownComplete) return null
-        generation = nextGeneration.getAndIncrement()
-        state = STARTING
-        error = null
-        teardownComplete = false
-        return generation
-    }
-
-    @Synchronized fun transition(expected: Long, next: String, failure: String? = null): Boolean {
-        if (generation != expected) return false
-        if (state == STOPPING && next != STOPPED && next != FAILED) return false
-        state = next
-        error = failure
-        if (next == FAILED) teardownComplete = false
-        if (next == STOPPED) teardownComplete = true
-        return true
-    }
-
-    @Synchronized fun completeFailedTeardown(expected: Long): Boolean {
-        if (generation != expected || state != FAILED) return false
-        teardownComplete = true
-        return true
-    }
-
-    @Synchronized fun cleanupPending(): Boolean =
-        state == STOPPING || (state == FAILED && !teardownComplete)
-
-    @Synchronized fun shouldDispatchStop(expected: Long): Boolean {
-        if (generation != expected) return false
-        return when (state) {
-            STOPPED, STOPPING -> false
-            FAILED -> !teardownComplete
-            else -> true
-        }
-    }
-
-    @Synchronized fun resetForTest() {
-        generation = 0
-        state = STOPPED
-        error = null
-        teardownComplete = true
-    }
-
-    fun snapshot(): Pair<String, String?> = state to error
-}
 
 internal data class VpnStartConfig(
     val socksAddr: String,
@@ -121,7 +56,7 @@ class RaysVpnService : VpnService() {
                     ConnectionControl.preferences(this).edit().putBoolean("running", false).commit()
                     VpnServiceState.transition(activeGeneration, VpnServiceState.STOPPING)
                     NativeBridge.cancelStart(requested)
-                    ConnectionControl.refresh(this)
+                    ConnectionControl.refresh()
                     worker.execute { stopVpn(requested, startId) }
                 }
                 return START_NOT_STICKY
@@ -147,6 +82,7 @@ class RaysVpnService : VpnService() {
                 activeGeneration = config.generation
                 activeStartId = startId
                 activeMode = ConnectionControl.mode(this)
+                VpnServiceState.setActiveMode(config.generation, activeMode)
                 ConnectionControl.preferences(this).edit().putBoolean("running", true).putString("dns", config.dnsResolver).apply()
                 val foregroundType = if (Build.VERSION.SDK_INT >= 34) {
                     if (activeMode == "socks") ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
@@ -157,11 +93,11 @@ class RaysVpnService : VpnService() {
                     ConnectionControl.preferences(this).edit().putBoolean("running", false).commit()
                     VpnServiceState.transition(config.generation, VpnServiceState.FAILED, error.message ?: "Android did not allow a background connection")
                     VpnServiceState.completeFailedTeardown(config.generation)
-                    ConnectionControl.refresh(this)
+                    ConnectionControl.refresh()
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                ConnectionControl.refresh(this)
+                ConnectionControl.refresh()
                 worker.execute { startVpn(config, startId) }
                 return START_STICKY
             }
@@ -184,6 +120,7 @@ class RaysVpnService : VpnService() {
             closeTunnel()
             val saved = JSONObject(NativeBridge.startClient(applicationInfo.dataDir, config.generation))
             activeMode = saved.getString("mode")
+            VpnServiceState.setActiveMode(config.generation, activeMode)
             if (VpnServiceState.snapshot().first == VpnServiceState.STOPPING) {
                 stopVpn(config.generation)
                 return
@@ -191,7 +128,7 @@ class RaysVpnService : VpnService() {
             if (activeMode == "socks") {
                 if (VpnServiceState.transition(config.generation, VpnServiceState.RUNNING)) {
                     getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification("SOCKS proxy is active"))
-                    ConnectionControl.refresh(this)
+                    ConnectionControl.refresh()
                     monitor = Thread({ monitorBridge(config.generation, 0) }, "rays-proxy-monitor").apply { isDaemon = true; start() }
                 }
                 return
@@ -249,7 +186,7 @@ class RaysVpnService : VpnService() {
                 NOTIFICATION_ID,
                 notification("VPN routing policy is active"),
             )
-            ConnectionControl.refresh(this)
+            ConnectionControl.refresh()
             monitor = Thread({ monitorBridge(config.generation, session) }, "rays-vpn-monitor").apply {
                 isDaemon = true
                 start()
@@ -264,7 +201,7 @@ class RaysVpnService : VpnService() {
             if (bridgeStopped) try { NativeBridge.stopClient() } catch (_: Throwable) { bridgeStopped = false }
             closeTunnel()
             VpnServiceState.transition(config.generation, VpnServiceState.FAILED, failure.message ?: "Connection startup failed")
-            ConnectionControl.refresh(this)
+            ConnectionControl.refresh()
             if (config.generation == VpnServiceState.generation && config.generation == activeGeneration) {
                 if (bridgeStopped) {
                     stopForeground(true)
@@ -291,11 +228,13 @@ class RaysVpnService : VpnService() {
                 if (!NativeBridge.clientRunning()) 0 else if (session > 0) NativeBridge.status(session) else BRIDGE_RUNNING
             } catch (failure: Throwable) {
                 VpnServiceState.transition(generation, VpnServiceState.FAILED, failure.message ?: "Could not read VPN bridge status")
+                ConnectionControl.refresh()
                 worker.execute { stopVpn(generation) }
                 return
             }
             if (status != BRIDGE_RUNNING) {
                 VpnServiceState.transition(generation, VpnServiceState.FAILED, "VPN packet bridge stopped unexpectedly")
+                ConnectionControl.refresh()
                 worker.execute { stopVpn(generation) }
                 return
             }
@@ -339,7 +278,7 @@ class RaysVpnService : VpnService() {
                 )
             }
         }
-        ConnectionControl.refresh(this)
+        ConnectionControl.refresh()
         if (bridgeStopped && stoppingStartId > 0 && VpnServiceState.generation == stoppingGeneration) {
             stopSelfResult(stoppingStartId)
         }
@@ -374,6 +313,7 @@ class RaysVpnService : VpnService() {
         ConnectionControl.preferences(this).edit().putBoolean("running", false).commit()
         val generation = activeGeneration
         VpnServiceState.transition(generation, VpnServiceState.STOPPING)
+        ConnectionControl.refresh()
         worker.execute { stopVpn(generation) }
         super.onRevoke()
     }
@@ -392,7 +332,7 @@ class RaysVpnService : VpnService() {
 
     // The started foreground service owns the tunnel, independently of Activity tasks.
     override fun onTaskRemoved(rootIntent: Intent?) {
-        ConnectionControl.refresh(this)
+        ConnectionControl.refresh()
         super.onTaskRemoved(rootIntent)
     }
 

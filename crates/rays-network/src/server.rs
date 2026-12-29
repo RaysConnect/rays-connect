@@ -53,6 +53,17 @@ pub trait AccessControl: Send + Sync + 'static {
     async fn lease(&self, device: &str, id: &str) -> Result<()>;
     async fn charge(&self, device: &str, bytes: usize) -> Result<()>;
     async fn release(&self, id: &str);
+    /// Trusted server-side policy; clients cannot choose a local proxy address.
+    async fn tcp_egress(
+        &self,
+        _host: &str,
+        _addresses: &[SocketAddr],
+    ) -> Result<Option<SocketAddr>> {
+        Ok(None)
+    }
+    async fn datagrams_allowed(&self) -> Result<bool> {
+        Ok(true)
+    }
 }
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -80,9 +91,38 @@ struct ServerInner {
     upload_budget: Arc<Semaphore>,
     dial_budget: Arc<Semaphore>,
     device_limits: Mutex<HashMap<Arc<str>, Weak<Semaphore>>>,
+    performance_slots: Semaphore,
+    performance_budget: Mutex<ProbeBudget>,
     flows: Mutex<HashMap<Arc<str>, Arc<Flow>>>,
     polls: Mutex<HashMap<String, Arc<Poll>>>,
     shutdown: CancellationToken,
+}
+#[derive(Default)]
+struct ProbeBudget {
+    global: VecDeque<Instant>,
+    devices: HashMap<String, VecDeque<Instant>>,
+}
+impl ProbeBudget {
+    fn admit(&mut self, device: &str, now: Instant) -> bool {
+        let fresh = |t: &Instant| now.duration_since(*t) < Duration::from_secs(60);
+        self.global.retain(fresh);
+        self.devices.retain(|_, times| {
+            times.retain(fresh);
+            !times.is_empty()
+        });
+        if self.global.len() >= 64
+            || self.devices.get(device).is_some_and(|v| v.len() >= 4)
+            || (!self.devices.contains_key(device) && self.devices.len() >= 1024)
+        {
+            return false;
+        }
+        self.global.push_back(now);
+        self.devices
+            .entry(device.into())
+            .or_default()
+            .push_back(now);
+        true
+    }
 }
 struct Poll {
     input: mpsc::Sender<Vec<u8>>,
@@ -155,6 +195,8 @@ impl Server {
                 upload_budget: Arc::new(Semaphore::new(8 * 1024 * 1024 / CHUNK)),
                 dial_budget: Arc::new(Semaphore::new(128)),
                 device_limits: Mutex::new(HashMap::new()),
+                performance_slots: Semaphore::new(4),
+                performance_budget: Mutex::new(ProbeBudget::default()),
                 config,
                 access,
                 flows: Mutex::new(HashMap::new()),
@@ -360,6 +402,44 @@ impl Server {
         mut cipher: Cipher,
         request: Frame,
     ) -> Result<()> {
+        if matches!(request, Frame::PerformanceProbe) {
+            let permit = self.inner.performance_slots.try_acquire();
+            if permit.is_err()
+                || !self
+                    .inner
+                    .performance_budget
+                    .lock()
+                    .await
+                    .admit(&identity.id, Instant::now())
+            {
+                transmit(
+                    &link,
+                    &mut cipher,
+                    &Frame::Error {
+                        code: "performance_busy".into(),
+                    },
+                )
+                .await?;
+                let _ = timeout(Duration::from_secs(1), link.recv()).await;
+                return Ok(());
+            }
+            let _permit = permit?;
+            return timeout(Duration::from_secs(5), async {
+                use crate::adaptive::PROBE_BYTES;
+                transmit(&link, &mut cipher, &Frame::PerformanceReady { bytes: PROBE_BYTES as u32 }).await?;
+                // No external target or retained flow. Encryption prevents CDN compression of the sample.
+                let bytes = vec![0u8; CHUNK];
+                for offset in (0..PROBE_BYTES).step_by(CHUNK) {
+                    transmit(&link, &mut cipher, &Frame::Data { offset: offset as u64, bytes: bytes.clone() }).await?;
+                }
+                transmit(&link, &mut cipher, &Frame::Fin { offset: PROBE_BYTES as u64 }).await?;
+                ensure!(matches!(receive(&mut link, &mut cipher).await?, Frame::Ack { offset } if offset == PROBE_BYTES as u64), "invalid performance receipt");
+                transmit(&link, &mut cipher, &Frame::Pong).await?;
+                // Let the client consume the queued completion before dropping its logical pump.
+                let _ = timeout(Duration::from_secs(1), link.recv()).await;
+                Ok::<_, anyhow::Error>(())
+            }).await?;
+        }
         if matches!(request, Frame::Probe) {
             ensure!(
                 self.inner.egress.as_ref().is_none_or(GatewayPool::ready),
@@ -373,6 +453,10 @@ impl Server {
             return Ok(());
         }
         if matches!(request, Frame::OpenDatagram) {
+            ensure!(
+                self.inner.access.datagrams_allowed().await?,
+                "UDP disabled by server egress policy"
+            );
             return self
                 .serve_datagrams(&identity.id, &mut link, &mut cipher)
                 .await;
@@ -495,6 +579,7 @@ impl Server {
                     _ = qualification.cancelled() => bail!("UDP exit lost qualification"),
                     _ = tokio::time::sleep_until(receive_deadline) => bail!("datagram peer timed out"),
                     _ = heartbeat.tick() => {
+                        ensure!(self.inner.access.datagrams_allowed().await?, "UDP disabled by server egress policy");
                         if let Some((index, pool)) = route { pool.ensure_qualified(index)?; }
                         self.inner.access.lease(device, &id).await?;
                         transmit(link, cipher, &Frame::Ping).await?;
@@ -514,6 +599,7 @@ impl Server {
                         receive_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
                         match frame {
                             Frame::Datagram { host,port,bytes } => {
+                                ensure!(self.inner.access.datagrams_allowed().await?, "UDP disabled by server egress policy");
                                 ensure!(!host.is_empty() && host.len()<=253 && port!=0 && !bytes.is_empty() && bytes.len()<=CHUNK,"invalid datagram");
                                 cache.retain(|_,(_,t)| t.elapsed() < Duration::from_secs(60));
                                 allowed.retain(|_,t| t.elapsed() < Duration::from_secs(60));
@@ -589,10 +675,41 @@ impl Server {
         }
         let dial = async {
             let _dial = self.inner.dial_budget.acquire().await?;
-            let (socket, qualification) = if let Some(gateways) = &self.inner.egress {
-                gateways
-                    .connect(host, port, self.inner.config.allow_private_targets)
+            let allow_private = self.inner.config.allow_private_targets;
+            // Resolve local DNS for selective admin rules only when they are enabled.
+            // Otherwise a configured global gateway retains its own resolver policy.
+            let selective = if !self.inner.access.datagrams_allowed().await? {
+                let addresses: Vec<_> = timeout(
+                    Duration::from_secs(10),
+                    tokio::net::lookup_host((host, port)),
+                )
+                .await??
+                .take(16)
+                .collect();
+                ensure!(!addresses.is_empty(), "target unavailable");
+                ensure!(
+                    allow_private || addresses.iter().all(|a| public_target(a.ip())),
+                    "target forbidden"
+                );
+                self.inner
+                    .access
+                    .tcp_egress(host, &addresses)
                     .await?
+                    .map(|proxy| (proxy, addresses))
+            } else {
+                None
+            };
+            let (socket, qualification) = if let Some((proxy, addresses)) = selective {
+                ensure!(
+                    proxy.ip().is_loopback() && proxy.port() != 0,
+                    "invalid server egress proxy"
+                );
+                (
+                    crate::egress::connect_selective(proxy, addresses[0]).await?,
+                    self.inner.shutdown.clone(),
+                )
+            } else if let Some(gateways) = &self.inner.egress {
+                gateways.connect(host, port, allow_private).await?
             } else {
                 let addresses: Vec<_> = timeout(
                     Duration::from_secs(10),
@@ -603,8 +720,7 @@ impl Server {
                 .collect();
                 ensure!(!addresses.is_empty(), "target unavailable");
                 ensure!(
-                    self.inner.config.allow_private_targets
-                        || addresses.iter().all(|a| public_target(a.ip())),
+                    allow_private || addresses.iter().all(|a| public_target(a.ip())),
                     "target forbidden"
                 );
                 (
@@ -1048,6 +1164,21 @@ async fn write_target_chunk<W: tokio::io::AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+    #[test]
+    fn performance_probe_rate_budget_bounds_clients_and_expires() {
+        let now = Instant::now();
+        let mut budget = ProbeBudget::default();
+        for _ in 0..4 {
+            assert!(budget.admit("same-device", now));
+        }
+        assert!(!budget.admit("same-device", now));
+        for n in 0..60 {
+            assert!(budget.admit(&format!("device-{n}"), now));
+        }
+        assert!(!budget.admit("overflow", now));
+        assert!(budget.admit("same-device", now + Duration::from_secs(61)));
+        assert_eq!(budget.devices.len(), 1);
+    }
 
     struct MemoryTestAccess;
     #[async_trait]
