@@ -87,6 +87,11 @@ impl Client {
         self.cancel.is_cancelled() || self.draining.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub(crate) async fn open(&self) -> Result<Link> {
+        Ok(self.open_with_headers().await?.0)
+    }
+    pub(crate) async fn open_with_headers(
+        &self,
+    ) -> Result<(Link, tokio::sync::oneshot::Receiver<()>)> {
         ensure!(!self.is_closed(), "multiplex carrier closed");
         let (response, output) = {
             let mut sender = self.sender.lock().await;
@@ -101,19 +106,24 @@ impl Client {
         };
         // Send the first authenticated logical record alongside the stream
         // headers instead of waiting an extra carrier round trip for HTTP 200.
-        Ok(stream_link(
+        let (accepted, headers) = tokio::sync::oneshot::channel();
+        let link = stream_link(
             async move {
                 let response = response.await?;
                 ensure!(
                     response.status() == StatusCode::OK,
                     "logical stream rejected"
                 );
+                // The peer accepts the logical stream before dialing a target.
+                // Report that separately from the target's eventual response.
+                let _ = accepted.send(());
                 Ok(response.into_body())
             },
             output,
             &self.cancel,
             Some(StreamCount::new(self.streams.clone())),
-        ))
+        );
+        Ok((link, headers))
     }
 }
 
@@ -511,8 +521,10 @@ mod tests {
             received: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             draining: Arc::default(),
         };
-        let mut link = tokio::time::timeout(Duration::from_secs(1), peer.open()).await??;
+        let (mut link, headers) =
+            tokio::time::timeout(Duration::from_secs(1), peer.open_with_headers()).await??;
         link.send(vec![1, 2, 3]).await?;
+        tokio::time::timeout(Duration::from_secs(1), headers).await??;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), link.recv()).await??,
             vec![1, 2, 3]

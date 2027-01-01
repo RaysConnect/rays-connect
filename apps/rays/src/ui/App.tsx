@@ -354,7 +354,9 @@ function App() {
         else setStatus(await invoke<Status>('connection_status'));
     }
     catch {
-        setStatus(stopped);
+        // A failed status read says nothing about the native listener.
+        // Checking keeps polling active until a confirmed response arrives.
+        setStatus({ state: 'checking' });
     } };
     const pullServerStatus = async () => { if (!isDesktopApp())
         return; try {

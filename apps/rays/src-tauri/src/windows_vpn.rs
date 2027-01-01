@@ -319,7 +319,10 @@ impl Controller {
                 let hello=tokio::time::timeout(Duration::from_secs(5),lines.next_line()).await.map_err(|_|"VPN helper handshake timeout".to_string())?.map_err(|e|e.to_string())?;
                 if hello.as_deref()!=Some(&config.token){return Err("Untrusted VPN helper connection".into())}
                 cleanup_pending=true;
-                let mut ping=tokio::time::interval(Duration::from_secs(3));let mut stop_sent=false;
+                let mut ping = tokio::time::interval(Duration::from_secs(3));
+                // A single fresh heartbeat suffices after sleep.
+                ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut stop_sent = false;
                 loop{tokio::select!{
                     _=stopping.cancelled(),if !stop_sent=>{writer.write_all(b"stop\n").await.map_err(|e|e.to_string())?;stop_sent=true;},
                     _=ping.tick(),if !stop_sent=>{writer.write_all(b"ping\n").await.map_err(|e|e.to_string())?;},

@@ -347,6 +347,47 @@ async fn transport_dns(socket: tokio::net::UdpSocket, plan: Plan) -> Result<()> 
         }
     }
 }
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn awake_time() -> Result<Duration> {
+    use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+    let mut ticks = 0;
+    // SAFETY: ticks is a valid writable u64 for the duration of the call.
+    ensure!(
+        unsafe { QueryUnbiasedInterruptTime(&mut ticks) } != 0,
+        "Windows could not read the awake timer"
+    );
+    Ok(Duration::from_micros(ticks / 10))
+}
+
+async fn supervise_desktop(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    now: impl Fn() -> Result<Duration>,
+) -> Result<()> {
+    let mut lines = BufReader::new(reader).lines();
+    let mut last_ping = now()?;
+    let mut remaining = HEARTBEAT_TIMEOUT;
+    loop {
+        match tokio::time::timeout(remaining, lines.next_line()).await {
+            Ok(line) => match line?.as_deref() {
+                Some("ping") => {
+                    last_ping = now()?;
+                    remaining = HEARTBEAT_TIMEOUT;
+                }
+                Some("stop") => return Ok(()),
+                Some(_) => anyhow::bail!("Invalid Windows VPN control message"),
+                None => anyhow::bail!("Windows VPN control channel closed"),
+            },
+            Err(_) => {
+                // The runtime timer may fire before the desktop resumes. Only
+                // charge time spent awake against the original heartbeat budget.
+                remaining = HEARTBEAT_TIMEOUT.saturating_sub(now()?.saturating_sub(last_ping));
+                ensure!(!remaining.is_zero(), "Windows VPN desktop heartbeat timed out");
+            }
+        }
+    }
+}
+
 async fn run(path: &Path) -> Result<()> {
     let bytes = std::fs::read(path)?;
     ensure!(bytes.len() <= 32768, "Session config too large");
@@ -399,15 +440,10 @@ async fn run(path: &Path) -> Result<()> {
         let setup=tokio::task::spawn_blocking(move||configure(&plan_clone)).await?;
         if let Err(e)=setup {cancel.cancel();let _=tokio::time::timeout(Duration::from_secs(15),&mut engine).await;engine.abort();return Err(e)}
         send(&mut writer,VpnStatus{state:"running".into(),cleanup_pending:true,socks_ready:true,interface:Some(config.adapter()),error:None}).await?;
-        let mut lines=BufReader::new(reader).lines();
-        let result=loop {
-            tokio::select! {
-                result=&mut dns_task=>break result.map_err(anyhow::Error::from).and_then(|r|r),
-                result=&mut engine=>break result.map_err(anyhow::Error::from).and_then(|r|r.map(|_|()).map_err(anyhow::Error::from)),
-                message=tokio::time::timeout(Duration::from_secs(15),lines.next_line())=>{
-                    match message {Ok(Ok(Some(s))) if s=="ping"=>{},_=>{cancel.cancel();break Ok(())}}
-                }
-            }
+        let result = tokio::select! {
+            result = &mut dns_task => result.map_err(anyhow::Error::from).and_then(|r| r),
+            result = &mut engine => result.map_err(anyhow::Error::from).and_then(|r| r.map(|_| ()).map_err(anyhow::Error::from)),
+            result = supervise_desktop(reader, awake_time) => result,
         };
         cancel.cancel();
         if !engine.is_finished()
@@ -468,6 +504,44 @@ pub fn entry() -> Result<()> {
 mod tests {
     use super::*;
     use hickory_proto::{op::{Message, Query, ResponseCode}, rr::{Name, RecordType}};
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_survives_suspend_and_resumes_before_stop() {
+        let (reader, mut desktop) = tokio::io::duplex(64);
+        let start = tokio::time::Instant::now();
+        // The runtime timer advances across suspend, but Windows has only
+        // been awake for two seconds when the first timer fires.
+        let awake = || Ok(start.elapsed().saturating_sub(Duration::from_secs(13)));
+        let (result, _) = tokio::join!(
+            supervise_desktop(reader, awake),
+            async {
+                tokio::time::sleep(Duration::from_secs(16)).await;
+                desktop.write_all(b"ping\n").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(13)).await;
+                desktop.write_all(b"stop\n").await.unwrap();
+            }
+        );
+        result.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_does_not_reset_the_full_deadline_after_resume() {
+        let (reader, _desktop) = tokio::io::duplex(64);
+        let start = tokio::time::Instant::now();
+        let awake = || Ok(start.elapsed().saturating_sub(Duration::from_secs(5)));
+        let error = supervise_desktop(reader, awake).await.unwrap_err();
+        assert!(error.to_string().contains("heartbeat"));
+        assert_eq!(start.elapsed(), HEARTBEAT_TIMEOUT + Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_distinguishes_explicit_stop_from_lost_control() {
+        let start = tokio::time::Instant::now();
+        supervise_desktop(&b"stop\n"[..], awake_time).await.unwrap();
+        assert!(supervise_desktop(&b"ping\n"[..], awake_time).await.is_err());
+        assert!(supervise_desktop(&b"invalid\n"[..], awake_time).await.is_err());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
 
     #[test]
     fn powershell_failures_are_readable_instead_of_clixml() {

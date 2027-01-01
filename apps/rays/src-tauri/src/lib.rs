@@ -30,6 +30,8 @@ mod macos_vpn_ipc;
 mod macos_vpn_setup;
 #[cfg(target_os = "windows")]
 mod windows_vpn;
+#[cfg(any(target_os = "windows", test))]
+mod windows_ingress;
 
 #[derive(Default)]
 struct ClientState {
@@ -2071,25 +2073,6 @@ async fn start_windows_vpn(
         rays_network::mac_egress::set_context(Some(physical)).map_err(|e| e.to_string())?;
         let result = async {
         connect_client(&state, &app).await?;
-        if !preferences.routing_rules.matches_host("example.com") {
-        let proxy = reqwest::Proxy::all("socks5h://127.0.0.1:1080").map_err(|e| e.to_string())?;
-        let response = reqwest::Client::builder()
-            .proxy(proxy)
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|e| e.to_string())?
-            .get("https://example.com/")
-            .send()
-            .await
-            .map_err(|_| {
-                "The encrypted tunnel is unreachable; Windows routes were not changed".to_string()
-            })?;
-        if !response.status().is_success() {
-            return Err(
-                "The encrypted tunnel check failed; Windows routes were not changed".into(),
-            );
-        }
-        }
         let profile = {
             let inner = state.inner.lock().await;
             if let Some(catalog) = &inner.catalog {
@@ -2118,11 +2101,6 @@ async fn start_windows_vpn(
         } else {
             profile
         };
-        if preferences.routing_rules.matches_host("example.com") {
-            // Direct rules must not turn the startup tunnel check into a direct
-            // HTTP request or prevent VPN startup when that site is filtered.
-            client::probe_profile(&profile).await.map_err(|_| "The authenticated tunnel is unreachable")?;
-        }
         let mut hosts = std::collections::HashSet::new();
         for endpoint in &profile.endpoints {
             let url = url::Url::parse(&endpoint.url).map_err(|e| e.to_string())?;
@@ -2138,26 +2116,17 @@ async fn start_windows_vpn(
                 }
             }
         }
-        let mut peers = std::collections::HashSet::new();
         let ingress_names: Vec<_> = hosts
             .iter()
             .filter(|host| host.parse::<IpAddr>().is_err())
             .cloned()
             .collect();
-        for host in hosts {
-            let resolved = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                tokio::net::lookup_host((host.as_str(), 443)),
-            )
-            .await
-            .map_err(|_| "Ingress DNS lookup timed out")?
-            .map_err(|e| e.to_string())?;
-            for address in resolved {
-                if !address.ip().is_loopback() {
-                    peers.insert(address.ip());
-                }
-            }
-        }
+        // Neither operation changes routes. Require both to finish before
+        // handing any addresses to the privileged helper.
+        let (peers, ()) = tokio::try_join!(
+            windows_ingress::resolve(hosts),
+            windows_ingress::check_tunnel(&profile, &preferences.routing_rules),
+        )?;
         // AppData can inherit EFS encryption, which Windows refuses to elevate.
         // Keep the credential-free helper in a private directory under the user home.
         let directory = std::path::PathBuf::from(
@@ -2168,7 +2137,7 @@ async fn start_windows_vpn(
             .windows_vpn
             .lock()
             .await
-            .start(directory, peers.into_iter().collect(), ingress_names, physical_index)
+            .start(directory, peers, ingress_names, physical_index)
             .await?;
         serde_json::to_value(status).map_err(|e| e.to_string())
         }.await;
